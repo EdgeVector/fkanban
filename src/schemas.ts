@@ -1,12 +1,17 @@
 // Schema-owned app records. Canonical field descriptions stay separate from record ownership.
 
-export const OWNER_APP_ID = "fkanban";
+export const OWNER_APP_ID = "kanban";
 
 export function namespacedSchemaName(shortName: string): string {
   return `${OWNER_APP_ID}/${shortName}`;
 }
 
-export type FieldType = "String" | "DateTime" | { Array: "String" };
+export type FieldType = "String" | "Integer" | "DateTime" | { Array: "String" };
+
+export type KeyPart = string | { field: string; order: "largest_first" };
+export type FieldMark =
+  | { alternate_key: true | { order_by: KeyPart[] } }
+  | { sorted: "ascending" | "largest_first" };
 
 export type SchemaDefinition = {
   name: string;
@@ -16,15 +21,17 @@ export type SchemaDefinition = {
   // Card, Board, and Milestone use Hash primary keys. Flow events use HashRange.
   schema_type: "Hash" | "HashRange";
   key: { hash_field: string; range_field?: string };
-  alternate_keys?: Record<string, {
-    hash_field?: string;
-    hash_literal?: string;
-    range_field?: string | null;
-    range_parts?: Array<{ field: string; format?: "text" | "reverse_time_millis" | { padded_text: { width: number } } }>;
-    range_separator?: string;
-    omit_empty_hash?: boolean;
-    missing?: "reject" | "omit";
-  }>;
+  /**
+   * Fields marked as alternate keys. LastDB computes each key's entries from the
+   * record when it is written, so the app names no key and sends no key value.
+   * A read names the marked field in `via`.
+   */
+  field_keys?: Record<string, FieldMark>;
+  /** The primary key's kind, and no named alternate key (LastDB refuses a named one). */
+  record_keys?: {
+    primary: { kind: "hash" } | { kind: "hash_range"; range_type: string };
+    alternates: Record<string, never>;
+  };
   fields: string[];
   field_types: Record<string, FieldType>;
   field_descriptions: Record<string, string>;
@@ -103,7 +110,7 @@ export const CARD_FIELD_DESCRIPTIONS: Record<string, string> = {
   title: "one-line card name",
   board: "board slug",
   column: DEFAULT_COLUMNS.join("|"),
-  position: "integer-as-string ordering within the column",
+  position: "integer ordering within the column (the app reads and writes it as text)",
   assignee: "who owns the card",
   tags: "array of freeform labels",
   deps: "array of dependency card slugs",
@@ -144,7 +151,7 @@ export const MILESTONE_FIELD_DESCRIPTIONS: Record<string, string> = {
   body: "markdown outcome, acceptance criteria, and rationale",
   board: "board whose cards this milestone groups",
   state: "planned|active|blocked|proving|complete|abandoned",
-  position: "integer-as-string portfolio ordering",
+  position: "integer portfolio ordering (the app reads and writes it as text)",
   north_star: "fbrain North Star slug this outcome advances",
   driver: "person, agent, or routine responsible for reconciliation",
   deps: "array of milestone slugs that must complete first",
@@ -159,12 +166,14 @@ export const MILESTONE_FIELD_DESCRIPTIONS: Record<string, string> = {
 function defaultStringFieldTypes(
   fields: readonly string[],
   arrayFields: readonly string[],
+  integerFields: readonly string[] = [],
 ): Record<string, FieldType> {
   const arrays = new Set(arrayFields);
+  const integers = new Set(integerFields);
   return Object.fromEntries(
     fields.map((field) => [
       field,
-      arrays.has(field) ? { Array: "String" } : "String",
+      arrays.has(field) ? { Array: "String" } : integers.has(field) ? "Integer" : "String",
     ]),
   ) as Record<string, FieldType>;
 }
@@ -185,7 +194,12 @@ export const cardSchema: AddSchemaRequest = {
     schema_type: "Hash",
     key: { hash_field: "slug" },
     fields: [...CARD_FIELDS],
-    field_types: defaultStringFieldTypes(CARD_FIELDS, ["tags", "deps", "surfaces"]),
+    field_types: defaultStringFieldTypes(CARD_FIELDS, ["tags", "deps", "surfaces"], ["position"]),
+    // A board lists its cards by column, then position. A milestone lists its cards the same way.
+    field_keys: {
+      board: { alternate_key: { order_by: ["column", "position"] } },
+      milestone: { alternate_key: { order_by: ["column", "position"] } },
+    },
     field_descriptions: {
       ...CARD_FIELD_DESCRIPTIONS,
       body: "markdown description / notes",
@@ -230,7 +244,9 @@ export const milestoneSchema: AddSchemaRequest = {
     schema_type: "Hash",
     key: { hash_field: "slug" },
     fields: [...MILESTONE_FIELDS],
-    field_types: defaultStringFieldTypes(MILESTONE_FIELDS, ["deps"]),
+    field_types: defaultStringFieldTypes(MILESTONE_FIELDS, ["deps"], ["position"]),
+    // A board lists its milestones by state, then position.
+    field_keys: { board: { alternate_key: { order_by: ["state", "position"] } } },
     field_descriptions: { ...MILESTONE_FIELD_DESCRIPTIONS },
     field_classifications: { title: ["word"], body: ["word"] },
     field_data_classifications: generalDataClassifications(MILESTONE_FIELDS),

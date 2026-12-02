@@ -2,7 +2,7 @@
 # Brain: decision-2026-09-29-retire-lastgit-all-repos-to-github.
 #
 # `ci-required` is the branch-protection check. It needs `gate`, which runs
-# .lastgit/ci.sh (shell syntax, schema-sync boundary, typecheck, and a
+# .lastgit/ci.sh (shell syntax, app boundary, manifest check, typecheck, and a
 # bundle compile of the CLI and MCP entrypoints). The tests were deleted
 # (Tom, 2026-10-09).
 name: ci-required

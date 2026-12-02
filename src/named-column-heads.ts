@@ -1,5 +1,5 @@
 import { WRITE_PROBE_SLUG } from "./record.ts";
-// Keep the existing numeric-position window rule on one named column key.
+// Keep the existing numeric-position window rule on one column of the board key.
 import type { NodeClient } from "./client.ts";
 import type { Config } from "./config.ts";
 import { keyRows } from "./multi-key.ts";
@@ -8,7 +8,7 @@ import { capComplete, headCardFrom, headKeyId, type HeadWindow, type HeadKey } f
 export async function namedColumnHeads(node: NodeClient, cfg: Config, keys: readonly HeadKey[]): Promise<Map<string, HeadWindow>> {
   const fields = ["slug", "title", "column", "position", "assignee", "tags", "deps", "kind", "milestone", "created_at"];
   const entries = await Promise.all(keys.map(async (key) => {
-    const rows = await keyRows(node, cfg.schemaHashes.card!, "by_board", { HashRangePrefix: { hash: key.board, prefix: `${key.column}#` } }, fields);
+    const rows = await keyRows(node, cfg.schemaHashes.card!, { via: "board", hash: key.board, prefix: [key.column] }, fields);
     const cards = rows.filter((row)=>row.key.hash!==WRITE_PROBE_SLUG).map((row) => headCardFrom({
       slug: String(row.key.hash), column: String(row.fields.column), position: String(row.fields.position),
       title: String(row.fields.title ?? ""), assignee: String(row.fields.assignee ?? ""),

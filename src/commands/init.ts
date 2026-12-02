@@ -1,26 +1,23 @@
-// Init declares owned schemas. It does not change existing records.
+// Init pins the owned schema names and seeds the default board. The installer places the schemas.
 import { syncOwnedModel } from "../owned-schema-init.ts";
 import { requireMultiKey } from "../multi-key.ts";
 import { newNodeClient, FkanbanError, type NodeClient, type Verbose } from "../client.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { fkanbanInvocation, mcpAddCommand } from "../mcp/register.ts";
-import { OWNER_APP_ID, DEFAULT_BOARD_SLUG, DEFAULT_COLUMNS } from "../schemas.ts";
-import { CONFIG_VERSION, defaultConfigPath, resolveSocketPath, tryReadConfig,
+import { DEFAULT_BOARD_SLUG, DEFAULT_COLUMNS } from "../schemas.ts";
+import { CONFIG_VERSION, ConfigInvalidError, defaultConfigPath, resolveSocketPath, tryReadConfig,
   writeConfig, schemaHashFor, type Config } from "../config.ts";
 import { boardToFields, findBoard, nowIso, type Board } from "../record.ts";
 
 export const DEFAULT_NODE_URL = "http://127.0.0.1";
-export const DEFAULT_SCHEMA_SERVICE_URL = "https://axo709qs11.execute-api.us-east-1.amazonaws.com";
 export type InitOptions = {
   nodeUrl?: string;
-  schemaServiceUrl?: string;
   nodeSocketPath?: string;
   configPath?: string;
-  bootstrapName?: string;
   verbose?: Verbose;
   print?: (line: string) => void;
 };
-export type InitResult = { config: Config; bootstrapped: boolean };
+export type InitResult = { config: Config };
 
 export async function seedDefaultBoard(node: NodeClient, config: Config, print: (line: string) => void): Promise<Board> {
   requireMultiKey(config);
@@ -40,35 +37,30 @@ export async function seedDefaultBoard(node: NodeClient, config: Config, print: 
 export async function runInit(opts: InitOptions): Promise<InitResult> {
   const print = opts.print ?? console.log;
   const configPath = opts.configPath ?? defaultConfigPath();
-  const priorConfig=existsSync(configPath)?readFileSync(configPath,"utf8"):null;
-  const existing = tryReadConfig(configPath);
+  const priorConfig = existsSync(configPath) ? readFileSync(configPath, "utf8") : null;
+  // A config from before the app API pinned schema hashes. Init rewrites it with exact names.
+  let existing: Config | null = null;
+  try { existing = tryReadConfig(configPath); } catch (error) {
+    if (!(error instanceof ConfigInvalidError)) throw error;
+    print(`        replacing the config at ${configPath}: ${error.message}`);
+  }
   if (existing) requireMultiKey(existing);
   assertSafePrimaryConfigRepoint({ existing, requestedNodeSocketPath: opts.nodeSocketPath, configPath,
     hasExplicitConfigPath: opts.configPath !== undefined || Boolean(process.env.KANBAN_CONFIG || process.env.FKANBAN_CONFIG) });
   const nodeUrl = opts.nodeUrl ?? existing?.nodeUrl ?? DEFAULT_NODE_URL;
-  const schemaServiceUrl = opts.schemaServiceUrl ?? existing?.schemaServiceUrl ?? DEFAULT_SCHEMA_SERVICE_URL;
   const nodeSocketPath = opts.nodeSocketPath ?? existing?.nodeSocketPath;
   const socketPath = resolveSocketPath({ nodeSocketPath });
-  print(`[1/3] read node identity at ${socketPath}`);
-  const probe = newNodeClient({ baseUrl: nodeUrl, verbose: opts.verbose, warn: print, socketPath });
-  const identity = await probe.autoIdentity();
-  let userHash: string;
-  const bootstrapped = !identity.provisioned;
-  if (identity.provisioned) userHash = identity.userHash;
-  else userHash = (await probe.bootstrap(opts.bootstrapName ?? "fkanban")).userHash;
-  const before = existing ? [] : await probe.listSchemas();
-  const canonicalVocabulary = existing ? Boolean(existing.schemaFieldAliases)
-    : !before.some(schema => schema.owner_app_id === OWNER_APP_ID && schema.fields.some(field => ["slug", "board"].includes(field)));
-  const node = newNodeClient({ baseUrl: nodeUrl, verbose: opts.verbose, socketPath,
-    schemaFieldAliases: existing?.schemaFieldAliases, canonicalVocabulary });
-  print("[2/3] declare schema-owned records and named keys");
-  const config = await syncOwnedModel(node, { configVersion: CONFIG_VERSION, nodeUrl, schemaServiceUrl,
-    userHash, schemaHashes: {}, ...(nodeSocketPath ? { nodeSocketPath } : {}) }, existing, canonicalVocabulary);
-  writeConfig(config, configPath,priorConfig);
+  print(`[1/3] pin the owned schemas (placed by \`lastdb app install kanban\`); app socket ${socketPath}`);
+  const config = syncOwnedModel({ configVersion: CONFIG_VERSION, nodeUrl,
+    ...(nodeSocketPath ? { nodeSocketPath } : {}) }, existing);
+  const node = newNodeClient({ baseUrl: nodeUrl, verbose: opts.verbose, socketPath });
+  print("[2/3] check that the node serves the Board schema to this app");
+  await node.listRecordKeys!(schemaHashFor("board", config), { limit: 1 });
+  writeConfig(config, configPath, priorConfig);
   print("[3/3] ensure the default board");
   await seedDefaultBoard(node, config, print);
-  printNextSteps(print, bootstrapped || existing === null);
-  return { config, bootstrapped };
+  printNextSteps(print, existing === null);
+  return { config };
 }
 
 export function assertSafePrimaryConfigRepoint(args: {
@@ -92,7 +84,7 @@ export function assertSafePrimaryConfigRepoint(args: {
       `${currentSocketPath} to ${requestedSocketPath}.`,
     hint:
       "Use KANBAN_CONFIG or FKANBAN_CONFIG to write an alternate config for " +
-      "a separate node init, or re-run against the configured primary socket.",
+      "a separate init, or re-run against the configured socket.",
   });
 }
 

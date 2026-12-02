@@ -1,17 +1,606 @@
 {
   "app_id": "kanban",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "source": "https://github.com/EdgeVector/fkanban.git",
   "metadata": {
     "display_name": "kanban",
-    "description": "kanban \u2014 a kanban board over fold_db. Cards move through columns; everything persists in folddb.",
+    "description": "kanban — a kanban board over fold_db. Cards move through columns; everything persists in folddb.",
     "homepage_url": "https://github.com/EdgeVector/fkanban"
   },
   "run": {
     "runtime": "bun",
     "entrypoint": "src/cli.ts"
   },
-  "schemas": [],
+  "schemas": [
+    {
+      "name": "Card",
+      "owner_app_id": "kanban",
+      "descriptive_name": "Card",
+      "purpose_statement": "A single work item on a kanban board, moved through columns over its lifecycle",
+      "schema_type": "Hash",
+      "fields": [
+        "work_card_slug",
+        "work_card_title",
+        "work_card_markdown",
+        "work_board_slug",
+        "work_board_column_name",
+        "work_card_position",
+        "work_card_assignee_identifier",
+        "work_card_tag_labels",
+        "work_card_dependency_slugs",
+        "work_card_surface_names",
+        "work_card_created_at",
+        "work_card_creator_identifier",
+        "work_card_updated_at",
+        "work_card_database_locator",
+        "repository_full_name",
+        "pull_request_base_branch_name",
+        "work_card_kind",
+        "work_card_block_status",
+        "work_card_block_reason",
+        "north_star_slug",
+        "work_milestone_slug",
+        "pull_request_url",
+        "development_branch_name"
+      ],
+      "field_types": {
+        "work_card_slug": "String",
+        "work_card_title": "String",
+        "work_card_markdown": "String",
+        "work_board_slug": "String",
+        "work_board_column_name": "String",
+        "work_card_position": "Integer",
+        "work_card_assignee_identifier": "String",
+        "work_card_tag_labels": {
+          "Array": "String"
+        },
+        "work_card_dependency_slugs": {
+          "Array": "String"
+        },
+        "work_card_surface_names": {
+          "Array": "String"
+        },
+        "work_card_created_at": "DateTime",
+        "work_card_creator_identifier": "String",
+        "work_card_updated_at": "DateTime",
+        "work_card_database_locator": "String",
+        "repository_full_name": "String",
+        "pull_request_base_branch_name": "String",
+        "work_card_kind": "String",
+        "work_card_block_status": "String",
+        "work_card_block_reason": "String",
+        "north_star_slug": "String",
+        "work_milestone_slug": "String",
+        "pull_request_url": "String",
+        "development_branch_name": "String"
+      },
+      "field_keys": {
+        "work_board_slug": {
+          "alternate_key": {
+            "order_by": [
+              "work_board_column_name",
+              "work_card_position"
+            ]
+          }
+        },
+        "work_milestone_slug": {
+          "alternate_key": {
+            "order_by": [
+              "work_board_column_name",
+              "work_card_position"
+            ]
+          }
+        }
+      },
+      "field_descriptions": {
+        "work_card_slug": "the stable slug of a work card",
+        "work_card_title": "the one-line title of a work card",
+        "work_card_markdown": "the Markdown description of a work card",
+        "work_board_slug": "the stable slug of a work board",
+        "work_board_column_name": "the named board column that holds a work card",
+        "work_card_position": "the integer position of a work card within its column",
+        "work_card_assignee_identifier": "the person or agent identifier assigned to a work card; empty when unassigned",
+        "work_card_tag_labels": "the tag labels attached to a work card",
+        "work_card_dependency_slugs": "the slugs of work cards that must complete before this card",
+        "work_card_surface_names": "the product surface names affected by a work card",
+        "work_card_created_at": "the RFC 3339 instant when a work card was created",
+        "work_card_creator_identifier": "the person or agent identifier that created a work card",
+        "work_card_updated_at": "the RFC 3339 instant when a work card was last updated",
+        "work_card_database_locator": "the database locator associated with a work card; empty when unspecified",
+        "repository_full_name": "the owner/name identifier of a source repository; empty when unspecified",
+        "pull_request_base_branch_name": "the source repository branch name against which a pull request compares its changes",
+        "work_card_kind": "the kind of a work card, such as pr, registry, or tracker",
+        "work_card_block_status": "the current block status of a work card",
+        "work_card_block_reason": "the reason a work card cannot proceed; empty when no block is recorded",
+        "north_star_slug": "the slug of the North Star that owns the outcome; empty when no North Star is assigned",
+        "work_milestone_slug": "the stable slug of a work milestone; empty on a card with no assigned milestone",
+        "pull_request_url": "the complete URL of a pull request; empty when no pull request is assigned",
+        "development_branch_name": "the source repository branch name for the proposed work; empty when unspecified"
+      },
+      "field_classifications": {
+        "work_card_title": [
+          "word"
+        ],
+        "work_card_markdown": [
+          "word"
+        ]
+      },
+      "field_data_classifications": {
+        "work_card_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_title": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_markdown": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_column_name": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_position": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_assignee_identifier": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_tag_labels": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_dependency_slugs": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_surface_names": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_created_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_creator_identifier": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_updated_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_database_locator": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "repository_full_name": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "pull_request_base_branch_name": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_kind": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_block_status": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_block_reason": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "north_star_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "pull_request_url": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "development_branch_name": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        }
+      },
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        },
+        "alternates": {}
+      },
+      "field_versions": {
+        "work_card_slug": 1,
+        "work_card_title": 1,
+        "work_card_markdown": 1,
+        "work_board_slug": 1,
+        "work_board_column_name": 1,
+        "work_card_position": 1,
+        "work_card_assignee_identifier": 1,
+        "work_card_tag_labels": 1,
+        "work_card_dependency_slugs": 1,
+        "work_card_surface_names": 1,
+        "work_card_created_at": 1,
+        "work_card_creator_identifier": 1,
+        "work_card_updated_at": 1,
+        "work_card_database_locator": 1,
+        "repository_full_name": 1,
+        "pull_request_base_branch_name": 1,
+        "work_card_kind": 1,
+        "work_card_block_status": 1,
+        "work_card_block_reason": 1,
+        "north_star_slug": 1,
+        "work_milestone_slug": 1,
+        "pull_request_url": 1,
+        "development_branch_name": 1
+      }
+    },
+    {
+      "name": "Board",
+      "owner_app_id": "kanban",
+      "descriptive_name": "Board",
+      "purpose_statement": "A named kanban board defining an ordered set of columns cards flow through",
+      "schema_type": "Hash",
+      "fields": [
+        "work_board_slug",
+        "work_board_title",
+        "work_board_markdown",
+        "work_board_column_names",
+        "work_board_created_at",
+        "work_board_updated_at"
+      ],
+      "field_types": {
+        "work_board_slug": "String",
+        "work_board_title": "String",
+        "work_board_markdown": "String",
+        "work_board_column_names": {
+          "Array": "String"
+        },
+        "work_board_created_at": "DateTime",
+        "work_board_updated_at": "DateTime"
+      },
+      "field_descriptions": {
+        "work_board_slug": "the stable slug of a work board",
+        "work_board_title": "the one-line title of a work board",
+        "work_board_markdown": "the Markdown description of a work board",
+        "work_board_column_names": "the ordered names of the columns of a work board",
+        "work_board_created_at": "the RFC 3339 instant when a work board was created",
+        "work_board_updated_at": "the RFC 3339 instant when a work board was last updated"
+      },
+      "field_classifications": {
+        "work_board_title": [
+          "word"
+        ],
+        "work_board_markdown": [
+          "word"
+        ]
+      },
+      "field_data_classifications": {
+        "work_board_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_title": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_markdown": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_column_names": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_created_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_updated_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        }
+      },
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        },
+        "alternates": {}
+      },
+      "field_versions": {
+        "work_board_slug": 1,
+        "work_board_title": 1,
+        "work_board_markdown": 1,
+        "work_board_column_names": 1,
+        "work_board_created_at": 1,
+        "work_board_updated_at": 1
+      }
+    },
+    {
+      "name": "Milestone",
+      "owner_app_id": "kanban",
+      "descriptive_name": "Milestone",
+      "purpose_statement": "A bounded, multi-card outcome managed and completed through terminal proof",
+      "schema_type": "Hash",
+      "fields": [
+        "work_milestone_slug",
+        "work_milestone_title",
+        "work_milestone_markdown",
+        "work_board_slug",
+        "work_milestone_state",
+        "work_milestone_position",
+        "north_star_slug",
+        "work_milestone_driver_name",
+        "work_milestone_dependency_slugs",
+        "work_milestone_proof_card_slug",
+        "work_milestone_proof_status",
+        "work_milestone_block_reason",
+        "work_milestone_created_at",
+        "work_milestone_updated_at",
+        "work_milestone_completed_at_text"
+      ],
+      "field_types": {
+        "work_milestone_slug": "String",
+        "work_milestone_title": "String",
+        "work_milestone_markdown": "String",
+        "work_board_slug": "String",
+        "work_milestone_state": "String",
+        "work_milestone_position": "Integer",
+        "north_star_slug": "String",
+        "work_milestone_driver_name": "String",
+        "work_milestone_dependency_slugs": {
+          "Array": "String"
+        },
+        "work_milestone_proof_card_slug": "String",
+        "work_milestone_proof_status": "String",
+        "work_milestone_block_reason": "String",
+        "work_milestone_created_at": "DateTime",
+        "work_milestone_updated_at": "DateTime",
+        "work_milestone_completed_at_text": "String"
+      },
+      "field_keys": {
+        "work_board_slug": {
+          "alternate_key": {
+            "order_by": [
+              "work_milestone_state",
+              "work_milestone_position"
+            ]
+          }
+        }
+      },
+      "field_descriptions": {
+        "work_milestone_slug": "the stable slug of a work milestone; empty on a card with no assigned milestone",
+        "work_milestone_title": "the one-line title of a work milestone",
+        "work_milestone_markdown": "the Markdown description of a work milestone",
+        "work_board_slug": "the stable slug of a work board",
+        "work_milestone_state": "the lifecycle state of a work milestone",
+        "work_milestone_position": "the integer position of a work milestone within its state",
+        "north_star_slug": "the slug of the North Star that owns the outcome; empty when no North Star is assigned",
+        "work_milestone_driver_name": "the routine or agent name responsible for the next milestone action",
+        "work_milestone_dependency_slugs": "the slugs of milestones that must complete before this milestone",
+        "work_milestone_proof_card_slug": "the slug of the terminal product verification card for a work milestone",
+        "work_milestone_proof_status": "the status of the terminal product verification for a work milestone",
+        "work_milestone_block_reason": "the reason a work milestone cannot proceed; empty when no block is recorded",
+        "work_milestone_created_at": "the RFC 3339 instant when a work milestone was created",
+        "work_milestone_updated_at": "the RFC 3339 instant when a work milestone was last updated",
+        "work_milestone_completed_at_text": "the RFC 3339 completion instant as text, or an empty value for an incomplete work milestone"
+      },
+      "field_classifications": {
+        "work_milestone_title": [
+          "word"
+        ],
+        "work_milestone_markdown": [
+          "word"
+        ]
+      },
+      "field_data_classifications": {
+        "work_milestone_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_title": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_markdown": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_board_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_state": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_position": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "north_star_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_driver_name": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_dependency_slugs": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_proof_card_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_proof_status": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_block_reason": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_created_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_updated_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_milestone_completed_at_text": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        }
+      },
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        },
+        "alternates": {}
+      },
+      "field_versions": {
+        "work_milestone_slug": 1,
+        "work_milestone_title": 1,
+        "work_milestone_markdown": 1,
+        "work_board_slug": 1,
+        "work_milestone_state": 1,
+        "work_milestone_position": 1,
+        "north_star_slug": 1,
+        "work_milestone_driver_name": 1,
+        "work_milestone_dependency_slugs": 1,
+        "work_milestone_proof_card_slug": 1,
+        "work_milestone_proof_status": 1,
+        "work_milestone_block_reason": 1,
+        "work_milestone_created_at": 1,
+        "work_milestone_updated_at": 1,
+        "work_milestone_completed_at_text": 1
+      }
+    },
+    {
+      "name": "FeatureFlowEvents",
+      "owner_app_id": "kanban",
+      "descriptive_name": "FkanbanFeatureFlowEventsByMilestone",
+      "purpose_statement": "Keyed feature-card transition history by milestone and card, used to report current stage latency without a board scan",
+      "schema_type": "HashRange",
+      "fields": [
+        "work_milestone_slug",
+        "work_flow_event_key",
+        "work_card_slug",
+        "north_star_slug",
+        "work_flow_generation_decimal_text",
+        "work_flow_event_kind",
+        "work_flow_stage",
+        "work_flow_event_occurred_at",
+        "work_flow_ledger_record_created_at",
+        "work_flow_ledger_record_updated_at"
+      ],
+      "field_types": {
+        "work_milestone_slug": "String",
+        "work_flow_event_key": "String",
+        "work_card_slug": "String",
+        "north_star_slug": "String",
+        "work_flow_generation_decimal_text": "String",
+        "work_flow_event_kind": "String",
+        "work_flow_stage": "String",
+        "work_flow_event_occurred_at": "DateTime",
+        "work_flow_ledger_record_created_at": "DateTime",
+        "work_flow_ledger_record_updated_at": "DateTime"
+      },
+      "field_descriptions": {
+        "work_milestone_slug": "the stable slug of a work milestone; empty on a card with no assigned milestone",
+        "work_flow_event_key": "the card slug, zero-padded generation, and event kind joined by #, or the card current marker",
+        "work_card_slug": "the stable slug of a work card",
+        "north_star_slug": "the slug of the North Star that owns the outcome; empty when no North Star is assigned",
+        "work_flow_generation_decimal_text": "the base-10 text of the work flow generation number for one card",
+        "work_flow_event_kind": "the create, claim, review, done, reopen, or current event kind of a work flow",
+        "work_flow_stage": "the feature stage associated with a work flow event",
+        "work_flow_event_occurred_at": "the RFC 3339 instant when a work flow event occurred",
+        "work_flow_ledger_record_created_at": "the RFC 3339 instant when a work flow ledger record was first created",
+        "work_flow_ledger_record_updated_at": "the RFC 3339 instant when a work flow ledger record was last updated"
+      },
+      "field_classifications": {},
+      "field_data_classifications": {
+        "work_milestone_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_event_key": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_card_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "north_star_slug": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_generation_decimal_text": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_event_kind": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_stage": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_event_occurred_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_ledger_record_created_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        },
+        "work_flow_ledger_record_updated_at": {
+          "sensitivity_level": 0,
+          "data_domain": "general"
+        }
+      },
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "String"
+        },
+        "alternates": {}
+      },
+      "field_versions": {
+        "work_milestone_slug": 1,
+        "work_flow_event_key": 1,
+        "work_card_slug": 1,
+        "north_star_slug": 1,
+        "work_flow_generation_decimal_text": 1,
+        "work_flow_event_kind": 1,
+        "work_flow_stage": 1,
+        "work_flow_event_occurred_at": 1,
+        "work_flow_ledger_record_created_at": 1,
+        "work_flow_ledger_record_updated_at": 1
+      }
+    }
+  ],
   "install": {
     "prepare": [
       {
@@ -56,5 +645,21 @@
     ],
     "post_install": [],
     "requires": []
+  },
+  "dependencies": [],
+  "access": {
+    "read": [
+      "kanban/Card",
+      "kanban/Board",
+      "kanban/Milestone",
+      "kanban/FeatureFlowEvents"
+    ],
+    "write": [
+      "kanban/Card",
+      "kanban/Board",
+      "kanban/Milestone",
+      "kanban/FeatureFlowEvents"
+    ],
+    "extensions": []
   }
 }

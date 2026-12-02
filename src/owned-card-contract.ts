@@ -1,9 +1,9 @@
 import type { NodeClient } from "./client.ts";
 
-// This capability promises the existing native guarded batch on one owned
-// schema. App benchmarks measure competing guarded writes before release.
+// The app API writes a list of records as one atomic commit. Each `replace` or `delete`
+// names the revision it read, so a competing write refuses the whole list. This is the
+// atomic guarded batch that the create-only and guarded flows rely on. The client always
+// has it when it can write a list.
 export async function ownedCardBatchSupported(node: NodeClient): Promise<boolean> {
-  const response = await node.rawCall("GET", "/api/version");
-  const version = response.json as { capabilities?: Record<string, boolean> };
-  return response.status === 200 && version?.capabilities?.atomic_owned_mutations_v1 === true;
+  return typeof node.updateRecords === "function";
 }

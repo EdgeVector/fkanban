@@ -316,7 +316,7 @@ export async function listResult(
   // Terminal map needs the board list; the footer needs the other boards' slugs.
   // Re-deriving either would be a second Board read for data already in hand.
   const boardsRead = listBoards(opts.node, opts.cfg);
-  // Each column uses its named key. The window is derived from current records.
+  // Each column is a whole-part prefix read of the board field. The window is derived from current records.
   const readHeads = (keys: Parameters<typeof namedColumnHeads>[2]) => namedColumnHeads(opts.node, opts.cfg, keys);
   const listedColumns = opts.column ? [opts.column] : [...DEFAULT_COLUMNS];
   const headsRead = readHeads(
@@ -414,7 +414,7 @@ export async function listResult(
   //
   // Other boards' current column windows. A failed read
   // does not: the current board still renders, and the footer names the boards
-  // that were not read. Each requested column uses its own named key.
+  // that were not read. Each requested column uses its own prefix read of the board field.
   let footer = "";
   if (!opts.column && !opts.json && !opts.wide) {
     const otherBoards = allBoards.filter((board) => board.slug !== boardSlug);

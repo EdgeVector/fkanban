@@ -15,7 +15,7 @@ export function loadCtx(
   const cfg = readConfig(opts.configPath);
   requireMultiKey(cfg);
   const node = newNodeClient({
-    baseUrl: cfg.nodeUrl, schemaFieldAliases:cfg.schemaFieldAliases,
+    baseUrl: cfg.nodeUrl,
     verbose: opts.verbose,
     socketPath: resolveSocketPath(cfg),
     // Omitted for ordinary commands, so they keep the plain board label.

@@ -46,15 +46,6 @@
         "data_domain": "general"
       }
     },
-    "work_card_position_decimal_text": {
-      "description": "the base-10 text of the integer position of a work card within its column",
-      "field_type": "String",
-      "version": 1,
-      "classification": {
-        "sensitivity_level": 0,
-        "data_domain": "general"
-      }
-    },
     "work_card_assignee_identifier": {
       "description": "the person or agent identifier assigned to a work card; empty when unassigned",
       "field_type": "String",
@@ -225,15 +216,6 @@
     },
     "work_milestone_state": {
       "description": "the lifecycle state of a work milestone",
-      "field_type": "String",
-      "version": 1,
-      "classification": {
-        "sensitivity_level": 0,
-        "data_domain": "general"
-      }
-    },
-    "work_milestone_position_decimal_text": {
-      "description": "the base-10 text of the integer position of a work milestone within its state",
       "field_type": "String",
       "version": 1,
       "classification": {
@@ -433,6 +415,24 @@
         "sensitivity_level": 0,
         "data_domain": "general"
       }
+    },
+    "work_card_position": {
+      "description": "the integer position of a work card within its column",
+      "field_type": "Integer",
+      "version": 1,
+      "classification": {
+        "sensitivity_level": 0,
+        "data_domain": "general"
+      }
+    },
+    "work_milestone_position": {
+      "description": "the integer position of a work milestone within its state",
+      "field_type": "Integer",
+      "version": 1,
+      "classification": {
+        "sensitivity_level": 0,
+        "data_domain": "general"
+      }
     }
   },
   "schemas": {
@@ -450,7 +450,7 @@
       "body": "work_card_markdown",
       "board": "work_board_slug",
       "column": "work_board_column_name",
-      "position": "work_card_position_decimal_text",
+      "position": "work_card_position",
       "assignee": "work_card_assignee_identifier",
       "tags": "work_card_tag_labels",
       "deps": "work_card_dependency_slugs",
@@ -487,7 +487,7 @@
       "body": "work_milestone_markdown",
       "board": "work_board_slug",
       "state": "work_milestone_state",
-      "position": "work_milestone_position_decimal_text",
+      "position": "work_milestone_position",
       "north_star": "north_star_slug",
       "driver": "work_milestone_driver_name",
       "deps": "work_milestone_dependency_slugs",

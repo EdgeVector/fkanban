@@ -51,7 +51,7 @@ CLI and MCP use the same parser, policy gates, finite deltas, and compound write
 Contract version 2 requires schema-owned values and `atomic_owned_mutations_v1`.
 The batch has 23 canonical guards and one final Card update.
 The maximum is 24 operations. All operations request durable acknowledgement.
-LastDB changes the named alternate addresses with the primary record in that request.
+LastDB computes the entries of the marked fields with the primary record in that write.
 An absent canonical Card refuses. An existing primary record refuses a create-only request.
 The writer leaves body marks intact during recovery edits and keeps the exact witness and readback rules.
 

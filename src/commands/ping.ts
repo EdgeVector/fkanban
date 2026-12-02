@@ -1,6 +1,6 @@
 // `kanban ping` — one cheap liveness request to the node. The socket-safe
 // answer to "is the node up", replacing the `kanban list` health-check
-// convention: a status read costs the node one request, a list costs a board
+// convention: a one-key read costs the node one request, a list costs a board
 // read. Report shape is shared verbatim by `ping --json` and the MCP
 // `fkanban_ping` tool so the two can't diverge (same pattern as doctor).
 
@@ -19,18 +19,15 @@ export type PingOptions = {
    *
    * The MCP server is that caller: it is handed a `Config` at construction and
    * every other tool it exposes uses it, but `fkanban_ping` alone went back to
-   * disk through `tryReadConfig` and probed whatever node THAT file named. Two
-   * consequences, and the second is why this parameter exists:
-   *
-   *   - a server explicitly pointed at one node could ping a different one.
-   *     `/api/status` is ~176 KB, 98% of it the node's telemetry ring.
+   * disk through `tryReadConfig` and probed whatever node THAT file named, so a
+   * server explicitly pointed at one node could ping a different one.
    *
    * `configPath` still wins nothing over this: an explicit config is the most
    * specific thing a caller can supply, so it short-circuits the disk read.
    */
   cfg?: Config;
   /**
-   * Deadline for the single status request. Omitted, the probe inherits the
+   * Deadline for the single keyed request. Omitted, the probe inherits the
    * shared data-plane default (`FKANBAN_HTTP_TIMEOUT_MS`, else 30s).
    *
    * Exposed so a caller with its own budget can bound the probe to it rather
@@ -59,9 +56,15 @@ export async function runPingStructured(
       error: "config missing — run `kanban init`",
     };
   }
+  let socketPath: string;
+  try {
+    socketPath = resolveSocketPath(cfg);
+  } catch (err) {
+    return { ok: false, latency_ms: 0, version: pkg.version, error: err instanceof Error ? err.message : String(err) };
+  }
   const report = await pingNode({
     nodeUrl: cfg.nodeUrl,
-    socketPath: resolveSocketPath(cfg),
+    socketPath,
     timeoutMs: opts.timeoutMs,
     verbose: opts.verbose,
   });
@@ -77,9 +80,8 @@ export async function pingCommand(opts: PingOptions = {}): Promise<number> {
     print(`✓ node ok in ${report.latency_ms}ms`);
   } else if (report.timed_out) {
     // Do NOT say "unreachable" here. The node answered nothing within the
-    // deadline, which on this endpoint is an ordinary outcome for a busy or
-    // freshly-restarted node — `/api/status` re-walks the entire store per
-    // request (see `PingReport.timed_out`). The fleet gates real work on this
+    // deadline, which is an ordinary outcome for a busy or freshly-restarted
+    // node (see `PingReport.timed_out`). The fleet gates real work on this
     // one line: CLAUDE.md points every agent at `kanban ping` as THE health
     // check, and routines that read "unreachable" stop. Saying "busy" instead
     // is not a softer word for the same thing, it is the accurate one, and it

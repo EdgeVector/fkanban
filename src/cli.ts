@@ -96,8 +96,8 @@ Commands:
   create-only-contract return the immutable atomic creation contract before config access
   guarded-contract     return the immutable factory contract before config access
   guarded-snapshot     exact raw Card snapshot; <slug> or --slugs-file PATH (--json)
-  init                 bootstrap a node + register schemas + seed default board
-                       (--node-url --schema-service-url --node-socket-path --name)
+  init                 pin the owned schemas + seed default board
+                       (--node-url --node-socket-path)
   add <slug>           create/update a card (--title --board --column --assignee --created-by --tags --deps --replace-deps --surfaces --priority P0-P3 --body, --force past a block)
   set <slug>           metadata-only update (north-star/milestone/tags/…); NEVER touches body or stdin
   mark <slug> <line>   append one marker line to a card body, idempotently
@@ -186,7 +186,7 @@ Usage:
   fkanban create-only-contract --json
 
 Use add --create-only for an unowned, unheld backlog Card. The Board must already exist.
-The node checks all 23 absent fields and publishes the Card and its named keys in one durable batch.
+The write checks all 23 fields absent and publishes the Card in one atomic write; LastDB computes its marked-field keys in the same transaction.
 An existing or partial Card refuses creation. No force, retry or fallback is allowed.`),
   "guarded-contract": withFooter(`fkanban guarded-contract — immutable factory contract
 
@@ -204,26 +204,23 @@ The single result is raw23 JSON with its final newline. The batch result preserv
 The file contains at most 256 unique slug tokens in a JSON array. Missing keys are explicit.
 Writes require --guard-snapshot PATH --snapshot-sha256 HEX and an exact expected owner.
 The next_snapshot_json string and SHA form the next witness; a fresh read cannot replace a failed witness.`),
-  init: withFooter(`fkanban init — bootstrap a node + register schemas + seed the default board
+  init: withFooter(`fkanban init — pin the owned schemas + seed the default board
 
 Usage:
   fkanban init [options]
 
 Options:
-  --node-url <url>            base URL of the fold_db node (e.g. http://127.0.0.1)
-  --schema-service-url <url>  schema_service URL recorded in config for diagnostics
-  --node-socket-path <path>   unix socket of the node, instead of --node-url
-  --name <name>               node bootstrap identity
+  --node-url <url>            a label for error text (default http://127.0.0.1)
+  --node-socket-path <path>   an explicit LastDB app socket; LASTDB_SOCKET_PATH (set by the launcher) wins
 
-Schema setup is orchestrated by the NODE through Mini's
-/api/apps/declare-schema route. The CLI does not contact --schema-service-url
-directly, but Mini must resolve or register every schema with Schema Service
-before returning its catalog identity. That URL is also recorded in
-~/.kanban/config.json for diagnostics. Init does not convert existing
-records. A node without compound named keys needs a compatible LastDB release.
+Kanban is an installed app. \`lastdb app install kanban\` places the schemas from
+lastdb-app.json and registers the app's access. Init does not declare schemas. It pins
+the exact schema names (kanban/Card, ...) in ~/.kanban/config.json and creates the
+default board. Start kanban through its \`~/.local/bin/kanban\` link so the launcher
+sets LASTDB_SOCKET_PATH and LASTDB_APP.
 
 Example:
-  fkanban init --node-url http://127.0.0.1 --name "Tom's board"`),
+  kanban init`),
 
   add: withFooter(`fkanban add — create or update a card (idempotent by slug)
 
@@ -691,7 +688,7 @@ structured-routing fills missing record fields from the current card brief.
 body-clobber-scan reports briefs that match known generated text.
 stale-blockers reports stale routing and pickup metadata. Use --apply for a change.
 archive-done removes old completed Cards and preserves dependency and proof holds.
-parity-check reads named keys and primary values twice. It reports stable differences,
+parity-check reads the board and milestone fields (marked as alternate keys) and the primary values twice. It reports stable differences,
 concurrent changes, and the exact scope. It never repairs or deletes records.
 
 Flags:
@@ -729,8 +726,8 @@ Examples:
 Usage:
   fkanban ping [--json]
 
-Sends a single unauthenticated status read over the node's socket — no board
-read, no schema resolution — and exits 0 iff the node answered. Use this for
+Sends one keys-only read of at most one Board key over the app socket — no board
+read, no card read — and exits 0 iff the node answered. Use this for
 "is the node up" health checks instead of \`kanban list\`; reach for
 \`kanban doctor\` only when something is actually misconfigured.
 
@@ -742,8 +739,8 @@ Flags:
 Usage:
   fkanban doctor [--json]
 
-Verifies the config, node identity, API version, schema owner, fields, and
-named key layouts. This command makes no data changes. A failed check exits non-zero.
+Verifies the config, the app socket, and that the node serves each owned schema to
+this app. This command makes no data changes. A failed check exits non-zero.
 
 Flags:
   --json               machine-readable { ok, checks } report`),
@@ -1029,7 +1026,7 @@ const UNIVERSAL_FLAGS = new Set(["help", "version", "verbose", "json", "json-arr
 const COMMAND_FLAGS: Record<string, Set<string>> = {
   rm: new Set([]),
   doctor: new Set([]),
-  init: new Set(["node-url", "schema-service-url", "node-socket-path", "name"]),
+  init: new Set(["node-url", "node-socket-path"]),
   add: new Set([
     "title", "board", "column", "assignee", "created-by", "tags", "deps", "replace-deps", "surfaces", "priority", "body", "force", "create-only",
     "repo", "base", "kind", "block-status", "block-reason", "north-star", "milestone", "pr-url", "branch",
@@ -1251,9 +1248,7 @@ async function main(argv: string[]): Promise<number> {
         wide: { type: "boolean" },
         all: { type: "boolean" },
         "node-url": { type: "string" },
-        "schema-service-url": { type: "string" },
         "node-socket-path": { type: "string" },
-        name: { type: "string" },
         worker: { type: "string" },
         "only-card": { type: "string" },
         "prefer-repo": { type: "string" },
@@ -1389,9 +1384,7 @@ async function dispatch(
       if (extra !== undefined) return extra;
       await runInit({
         nodeUrl: values["node-url"] as string | undefined,
-        schemaServiceUrl: values["schema-service-url"] as string | undefined,
         nodeSocketPath: values["node-socket-path"] as string | undefined,
-        bootstrapName: values.name as string | undefined,
         verbose,
       });
       return 0;

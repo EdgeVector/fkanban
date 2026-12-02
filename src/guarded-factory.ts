@@ -62,13 +62,11 @@ export async function compoundUpdate(opts: Context, witness: GuardSnapshot, inte
   for (const field of CARD_FIELDS) if (!allowed.includes(field) && JSON.stringify(witness.fields[field]) !== JSON.stringify(intended[field])) {
     guardError("guarded_delta_scope", `The finite operation cannot change ${field}.`);
   }
-  if (!await ownedCardBatchSupported(opts.node) || !opts.node.updateRecords || !opts.node.getSchema) {
-    guardError("guarded_batch_unsupported", "The atomic owned-record capability and live schema metadata are required.");
+  if (!await ownedCardBatchSupported(opts.node) || !opts.node.updateRecords) {
+    guardError("guarded_batch_unsupported", "The atomic owned-record batch is required.");
   }
-  const schema = await opts.node.getSchema(witness.schema_hash);
-  if (schema.key.hash_field !== "slug" || schema.key.range_field !== null ||
-      Object.keys(intended).some(field => !schema.fields.includes(field))) {
-    guardError("guarded_schema_unsupported", "The live schema must declare the Card key and guarded fields.");
+  if (Object.keys(intended).some(field => !(CARD_FIELDS as readonly string[]).includes(field))) {
+    guardError("guarded_schema_unsupported", "The guarded fields must be Card fields.");
   }
   await opts.node.updateRecords([
     ...CARD_FIELDS.map(field => ({ schemaHash: witness.schema_hash, keyHash: opts.slug,

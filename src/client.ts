@@ -1,54 +1,36 @@
-import { canonicalSchema, profilesFor } from "./canonical-vocabulary.ts";
-import { alternateKeyWire } from "./alternate-key-wire.ts";
-import { queryPageSize } from "./query-page-size.ts";
-import { encodeFieldRequest, decodeFieldReply, localSchemaMetadata, type FieldAliasProfiles } from "./field-alias-transport.ts";
+import { applicationAliasProfiles } from "./canonical-vocabulary.ts";
+import { ownedSchemas, wireSchemaName } from "./multi-key.ts";
+import { fieldAliasTransport, type FieldAliasProfiles } from "./field-alias-transport.ts";
 import type { SchemaDefinition } from "./schemas.ts";
-// Typed HTTP wrappers for the LastDB node.
+// Typed wrappers for the LastDB node.
 //
-// Writes go in as NodeOwner (no capability token) — fine for a local /
-// ephemeral node with app_identity enforcement off. All errors flow through
-// a single mapper so each failure mode maps to one actionable message.
+// Kanban is a restricted app. The launcher starts it with LASTDB_SOCKET_PATH set to the
+// app socket and LASTDB_APP set to the app id, and the node serves it only the
+// app API: `POST /v1/read` and `POST /v1/write`, for the schemas that
+// `lastdb-app.json` declares in its `access` block. Kanban builds no socket path.
+// All errors flow through a single mapper so each failure mode maps to one
+// actionable message.
 //
-// Local nodes are socket-only. Every node route — data plane, schema/identity
-// reads, and owner-session attestation — travels over the node's Unix-domain
-// control socket. The `nodeUrl` is a loopback identity string in
-// error/diagnostic text.
-//
-// Owner-session attestation (app-isolation default-on, fold#739): when the
-// node enforces app-isolation, owner-authority verbs (schema load, control
-// plane) demand an *attested transport* and reject unattested requests with
-// `403 transport_not_attested`. fkanban attests exactly like the CLI's
-// `attest_owner_session`: mint a one-time pairing code over the node's
-// Unix-domain control socket, exchange it over that same socket for a session
-// token, and present that token as `X-Folddb-Session` on every request.
-// Against a node with no control socket the mint fails, no token is obtained,
-// and requests proceed unattested (an owner verb will then 403) — the socket
-// is the only path, so a missing socket means the node is effectively
-// unreachable, not that TCP takes over.
+// The installer places the schemas from the manifest. Kanban does not declare
+// schemas, read identity, or call any owner-socket route.
 
 import { existsSync } from "node:fs";
 
 import {
-  CapabilityDeniedError,
-  CasConflictError,
+  AppApiError,
   LastDbClient,
   NodeTooOldError,
   PermissionDeniedError,
   RequestRejectedError,
   TransportError,
   UnexpectedResponseError,
-  capabilityStoreKey,
-  parseQueryResponse,
-  type CapabilityStore,
-  type JsonValue,
-  type KeyValue,
-  type QueryResult as SdkQueryResult,
-  type RowFields,
-  type SearchResult as SdkSearchResult,
-  type NodeVersion as SdkNodeVersion,
+  type Range as SdkRange,
+  type ReadItem,
+  type ReadResult,
+  type Record as SdkRecord,
   type Transport as SdkTransport,
+  type WriteItem,
 } from "@lastdb/app-sdk";
-import { KANBAN_APP_LABEL, MIN_LASTDB_API_VERSION } from "./lastdb-version.ts";
 
 import { isMalformedQuery, recordNodeRejection } from "./diagnostics.ts";
 
@@ -60,7 +42,6 @@ const noopVerbose: Verbose = () => {};
 // happens, so a user isn't blind to it before the owner verb 403s. Defaults to
 // a no-op so library callers stay silent unless they opt in.
 export type Warn = (msg: string) => void;
-const noopWarn: Warn = () => {};
 
 export class FkanbanError extends Error {
   readonly code: string;
@@ -78,6 +59,8 @@ export class FkanbanError extends Error {
 export type QueryRow = {
   fields: Record<string, unknown>;
   key: { hash: string | null; range: string | null };
+  /** The revision a replace or delete must name. Present on every record the app API returns. */
+  revision?: string;
 };
 
 export type QueryResponse = {
@@ -100,20 +83,13 @@ export type ListRecordKeysPage = {
   truncated: boolean;
 };
 
-export type RawResponse = {
-  status: number;
-  headers: Headers;
-  body: string;
-  json: unknown;
-};
-
 export type AppSearchOptions = {
   k?: number;
 };
 
 export type AppSearchHit = {
-  key_value: KeyValue;
-  fields: RowFields;
+  key_value: { hash: string | null; range: string | null };
+  fields: Record<string, unknown>;
   metadata?: unknown;
   schema_name: string;
   schema_display_name: string;
@@ -122,22 +98,9 @@ export type AppSearchHit = {
 
 export type CasExpectation =
   | { type: "absent"; field: string }
-  | { type: "value"; field: string; value: JsonValue };
+  | { type: "value"; field: string; value: string | string[] | number | boolean | null };
 
-export type AppSchemaDeclaration = {
-  app_id: string;
-  schema: string;
-  canonical: string;
-  identityHash?: string;
-  /** The node reports `reuse` or `register`. The installed schema owns its values. */
-  resolution: string;
-  decision?: string;
-  auditEventId?: string;
-  bindEligible: true;
-};
-
-// Preserve the complete-read row cap independently of per-request page cost.
-const QUERY_ROW_LIMIT = 1_000_000;
+const KANBAN_APP_ID = "kanban";
 
 // `X-LastDB-Client` ops-attribution labels. Real board work carries the plain
 // label; each DIAGNOSTIC entrypoint carries its own so `lastdb ops` can rank
@@ -189,10 +152,9 @@ export function groomOpsLabel(sub: string): string {
   return sub === "parity-check" ? PARITY_OPS_LABEL : `kanban-groom-${sub}`;
 }
 
-// fold's /api/query `filter` — exact field filters. `HashKey` is the special
-// primary-key point read; schema fields such as `column` may be backed by node
-// secondary indexes on newer nodes. Callers that need HashRangePrefix /
-// HashRangeKey cast through `as QueryFilter` (fold accepts those objects).
+// The `filter` of `queryAll`: exact key shapes. `HashKey` is the primary-key point read.
+// Callers that need HashRangeKeys / HashRangePrefix cast through `as QueryFilter`.
+// The client turns each shape into one `/v1/read` item.
 export type QueryFilter = Record<string, string>;
 
 // Every request gets a deadline so a contended node can never hang the CLI
@@ -255,13 +217,13 @@ function isServiceTimeout(err: unknown): boolean {
  * flight and may still land. Re-sending a mutation on that evidence is how a
  * retry turns into a double-apply.
  *
- * So writes (`/api/mutation`) surface their timeout unretried and the error's
+ * So writes (`/v1/write`) surface their timeout unretried and the error's
  * hint points the operator at re-running the command — which re-reads state
  * first — rather than the client silently re-sending behind their back.
  */
 function isSideEffectFreeRequest(method: string, path: string): boolean {
   if (method === "GET") return true;
-  return path === "/api/query" || path === "/api/app/search";
+  return path === "/v1/read";
 }
 
 /**
@@ -328,429 +290,297 @@ function busyBackoffMs(attempt: number, body: unknown): number {
   return base + Math.floor(Math.random() * 100);
 }
 
-export type LoadedSchema = {
-  // The canonical identity hash — what mutations/queries pin to.
-  name: string;
-  descriptive_name: string;
-  owner_app_id: string;
-  // The schema's declared field names, as the node reports them in
-  // `/api/schemas`. fkanban uses this to disambiguate when two schemas share
-  // an `owner_app_id` + `descriptive_name` (e.g. a stale duplicate alongside
-  // the current one): the resolver prefers the loaded schema whose `fields`
-  // SUPERSET the app's local definition, so a write of every local field is
-  // accepted — instead of blindly picking the first descriptive_name match,
-  // which can be a narrower stale version the node rejects writes against
-  // (fkanban #94: a 10-field `fkanban/Card` lingered beside the 18-field one).
-  // Empty when the node omits `fields` (older nodes) — callers fall back to
-  // descriptive_name matching + a write probe.
-  fields: string[];
+/** A range of a field marked as an alternate key. `hash` is the field's value as text. */
+export type ViaRange = { hash?: string; prefix?: unknown[]; start?: unknown[]; end?: unknown[] };
 
-  key: { hash_field: string; range_field: string | null } | null;
-  // Catalog lifecycle state (`Available` / `Blocked` / ...) as `/api/schemas`
-  // reports it. Only an `Available` schema answers a name resolution or accepts
-  // a write, so every claimant count fkanban derives from this list is scoped to
-  // it. `null` when the node omits the field; `isAvailableSchema` reads that as
-  // Available, because a node that lists a schema at all has it loaded.
-  //
-  // Optional so it matches `LoadedSchemaCandidate` in `schemas.ts` — the pure
-  // structural type every resolver takes. A required field here would let the
-  // two shapes drift apart on the one property that decides claimant counts.
-  state?: string | null;
-};
-
-// Read a `/api/schemas` entry's key layout. Returns `null` — NOT a zero value —
-// when the node omits `key` or reports no `hash_field`, so a caller can tell
-// "this node doesn't report layouts" apart from "this schema is keyed by ''".
-// Collapsing those two would let an older node's silence read as a layout match.
-function readKeyLayout(raw: unknown): { hash_field: string; range_field: string | null } | null {
-  if (!raw || typeof raw !== "object") return null;
-  const k = raw as Record<string, unknown>;
-  if (typeof k.hash_field !== "string" || k.hash_field.length === 0) return null;
-  return {
-    hash_field: k.hash_field,
-    range_field: typeof k.range_field === "string" && k.range_field.length > 0 ? k.range_field : null,
-  };
-}
-
-/** Live schema detail from GET /api/schema/{hash} (key layout for membership indexes). */
-export type SchemaDetail = {
-  name: string;
-  descriptive_name: string;
-  owner_app_id: string;
-  schema_type: string;
-  key: { hash_field: string; range_field: string | null };
-  fields: string[];
+export type RecordWrite = {
+  schemaHash: string;
+  fields: Record<string, unknown>;
+  keyHash: string;
+  /** HashRange range component; omit/null for Hash schemas. */
+  rangeKey?: string | null;
+  /** A guard the stored record must meet. A mismatch is a `cas_conflict`. */
+  expected?: CasExpectation;
+  /** Every write of the app API is on disk when it is acknowledged. Kept so callers need no change. */
+  durability?: "durable";
 };
 
 export type NodeClient = {
   baseUrl: string;
-  autoIdentity(): Promise<
-    | { provisioned: true; userHash: string }
-    | { provisioned: false; reason: string }
-  >;
-  bootstrap(name: string): Promise<{ userHash: string }>;
-  // GET /api/version — the client↔node compatibility handshake (app-sdk
-  // `version()`). A node that predates the route reports `apiVersion: 0`,
-  // `handshake: false`; never an error. `kanban doctor` prints it. The gate
-  // that ENFORCES `MIN_LASTDB_API_VERSION` runs once per client before the
-  // first request (see `requireNodeApiVersion` in `newNodeClient`). Optional
-  // on the type so hand-written test doubles stay small.
-  nodeVersion?(): Promise<SdkNodeVersion>;
-  loadSchemas(schemas?: string[]): Promise<{
-    available_schemas_loaded: number;
-    schemas_loaded_to_db: number;
-    failed_schemas: string[];
-  }>;
-  // GET /api/schemas — every schema currently loaded in the node, each with
-  // its canonical `name` (the identity hash mutations/queries pin to), its
-  // human `descriptive_name`, and its `owner_app_id`. fkanban uses this to
-  // resolve `fkanban/<Name>` → canonical hash after the schemas are published
-  // out-of-band via the exemem app-creation flow.
-  listSchemas(): Promise<LoadedSchema[]>;
-  /** GET /api/schema/{hash} — key layout + fields for one loaded schema. */
-  getSchema?(schemaHash: string): Promise<SchemaDetail>;
-  declareAppSchema?(appId: string, schema: Record<string, unknown>): Promise<AppSchemaDeclaration>;
-  createRecord(opts: {
-    schemaHash: string;
-    fields: Record<string, unknown>;
-    keyHash: string;
-    /** HashRange range component; omit/null for Hash schemas. */
-    rangeKey?: string | null;
-    expected?: CasExpectation;
-    /** `durable`: the node acks only after a local persistence barrier. */
-    durability?: "durable";
-  }): Promise<void>;
-  updateRecord(opts: {
-    schemaHash: string;
-    fields: Record<string, unknown>;
-    keyHash: string;
-    rangeKey?: string | null;
-    expected?: CasExpectation;
-    /** `durable`: the node acks only after a local persistence barrier. */
-    durability?: "durable";
-  }): Promise<void>;
+  createRecord(opts: RecordWrite): Promise<void>;
+  updateRecord(opts: RecordWrite): Promise<void>;
   deleteRecord(opts: { schemaHash: string; keyHash: string; rangeKey?: string | null }): Promise<void>;
-
-  updateRecords?(rows: Array<{
-    schemaHash: string;
-    fields: Record<string, unknown>;
-    keyHash: string;
-    rangeKey?: string | null;
-    expected?: CasExpectation;
-    durability?: "durable";
-  }>): Promise<void>;
-
+  /** One atomic write of several records. Every `expected` is checked against the records as read. */
+  updateRecords?(rows: RecordWrite[]): Promise<void>;
   deleteRecords?(rows: Array<{
     schemaHash: string;
     keyHash: string;
     rangeKey?: string | null;
   }>): Promise<void>;
-  /**
-   * Page live record identities without reading field values.
-   *
-   * Optional only so narrow test doubles that never enumerate a schema do not
-   * all need a dead method. Production clients always implement it, and every
-   * enumeration path requires it explicitly instead of falling back to query.
-   */
+  /** One page of the primary keys of a schema, without field values. */
   listRecordKeys?(schemaHash: string, opts?: { limit?: number; cursor?: string | null }): Promise<ListRecordKeysPage>;
+  /** Records by exact key, or by the primary range of a HashRange schema. Rows hold the requested fields. */
   queryAll(opts: { schemaHash: string; fields: string[]; filter?: QueryFilter; rawKeyEvidence?: boolean }): Promise<QueryResponse>;
+  /** One page of a read through a field the schema marks as an alternate key. `via` is the canonical field name. */
+  readVia?(opts: {
+    schemaHash: string;
+    via: string;
+    range: ViaRange;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ rows: QueryRow[]; nextCursor: string | null }>;
+  /** Semantic search is not part of the restricted app socket. Kept for the card-search fallback. */
   search?(query: string, opts?: AppSearchOptions): Promise<AppSearchHit[]>;
-  rawCall(method: string, path: string, body?: unknown): Promise<RawResponse>;
-  // Which transport local node requests take RIGHT NOW: `socket` when the owner
-  // socket (`<home>/data/folddb.sock`) was threaded in and the file currently
-  // exists; that one socket carries every node route. Local nodes are socket-only —
-  // the loopback TCP control plane was retired — so when no socket file is
-  // present this returns `unavailable`: requests have no live transport and
-  // will fail, NOT silently fall back to TCP. `socketPath` echoes the path
-  // consulted (so `kanban doctor` can name it). Re-evaluates `existsSync` on
-  // each call so a socket that appears/vanishes between calls is reported
-  // accurately.
+  /** Which socket the requests take right now. `socketPath` is the app socket the launcher passed. */
   nodeTransport(): { transport: "socket" | "unavailable"; socketPath?: string };
 };
 
-const FKANBAN_APP_ID = "fkanban";
+const APP_READ_BATCH = 64;
+// A write list of up to 32 mutations is a safe batch; a longer list is sent in chunks.
+export const APP_WRITE_BATCH = 32;
+// The node waits up to 10 seconds for a fill, so a few attempts cover a long one.
+const ALTERNATE_KEY_FILLING_ATTEMPTS = 12;
+const WRITE_CONFLICT_ATTEMPTS = 5;
+const QUERY_PAGE_LIMIT = 1000;
 
-const noopCapabilityStore: CapabilityStore = {
-  async store() {},
-  async load() {
-    return null;
-  },
-  async remove() {},
-};
-
-// The outcome of one attestation attempt. On failure it carries enough context
-// (whether the socket file even existed, plus the human-readable reason) for the
-// caller to build an actionable error if an owner verb later 403s.
-export type AttestationOutcome =
-  | { ok: true; token: string }
-  | { ok: false; socketPath: string; socketExists: boolean; reason: string };
-
-// Mint a one-time pairing code over the node's Unix-domain control socket and
-// exchange it for an owner-session token over the same owner socket.
-//
-// Returns a structured outcome: `{ ok: true, token }` on success, or
-// `{ ok: false, ... }` on ANY failure (socket missing, mint or exchange
-// non-2xx, parse error) with the reason + whether the socket existed. A failed
-// outcome means "proceed unattested": on a device-trust node nothing is
-// governed, so an unattested transport works fully — exactly fkanban's behavior
-// before app-isolation existed. Only when the node *does* enforce app-isolation
-// does the failure later surface (a `transport_not_attested` 403), and the
-// captured reason is what turns that into an actionable error.
-export async function attestOwnerSessionDetailed(
-  socketPath: string,
-  verbose: Verbose = noopVerbose,
-  // Ops attribution for the two control-socket calls below. Without it they go
-  // out bare and `lastdb ops` files them under `unknown`, which is how a
-  // diagnostic command can end up only PARTLY attributable — the pattern this
-  // header exists to prevent.
-  opsLabel: string = DEFAULT_OPS_LABEL,
-): Promise<AttestationOutcome> {
-  const socketExists = existsSync(socketPath);
-  const fail = (reason: string): AttestationOutcome => ({ ok: false, socketPath, socketExists, reason });
-
-  // Mint over the UDS control socket. Bun speaks unix-socket fetch directly;
-  // the `/control/*` verbs exist ONLY on this owner-attested channel.
-  let pairingCode: string;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const mintRes = await fetch("http://localhost/control/browser-pairing-code", {
-        method: "POST",
-        unix: socketPath,
-        headers: { "X-LastDB-Client": opsLabel },
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (!mintRes.ok) {
-        verbose(`attest: mint refused (HTTP ${mintRes.status}) — proceeding unattested`);
-        return fail(`the control socket refused the pairing-code mint (HTTP ${mintRes.status})`);
-      }
-      const minted = (await mintRes.json()) as Record<string, unknown>;
-      const code = minted.pairing_code;
-      if (typeof code !== "string" || code.length === 0) {
-        verbose("attest: mint response missing pairing_code — proceeding unattested");
-        return fail("the control socket's mint response carried no pairing_code");
-      }
-      pairingCode = code;
-      break;
-    } catch (err) {
-      // Socket missing / connect refused / timeout → not an app-isolation node.
-      const detail = err instanceof Error ? err.message : String(err);
-      if (socketExists && isConnectError(err) && attempt < SOCKET_CONNECT_RETRY_MAX) {
-        const wait = SOCKET_CONNECT_BACKOFF_MS[attempt - 1]!;
-        verbose(`attest: mint over socket ${socketPath} failed (${detail}) — retry ${attempt}/${SOCKET_CONNECT_RETRY_MAX - 1} after ${wait}ms`);
-        await sleep(wait);
-        continue;
-      }
-      verbose(`attest: mint over socket ${socketPath} failed (${detail}) — proceeding unattested`);
-      return fail(
-        socketExists
-          ? `the mint over the control socket failed (${detail})`
-          : `no control socket exists at that path`,
-      );
-    }
-  }
-
-  // Exchange the code for a session token OVER THE SAME UDS control socket the
-  // mint used. The loopback TCP listener is retired (fold `fold-retire-tcp-listener`),
-  // so a TCP exchange could only ever dead-end on connect and hang
-  // (~5s x SOCKET_CONNECT_RETRY_MAX, ~20-30s) before "proceeding unattested" —
-  // the dominant source of per-invocation CLI slowness. The node serves this
-  // route on the owner socket (verified against the primary `folddb.sock`).
-  try {
-    const exchangeRes = await fetch("http://localhost/api/session/browser-pair", {
-      method: "POST",
-      unix: socketPath,
-      headers: { "Content-Type": "application/json", "X-LastDB-Client": opsLabel },
-      body: JSON.stringify({ code: pairingCode }),
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!exchangeRes.ok) {
-      verbose(`attest: exchange refused (HTTP ${exchangeRes.status}) — proceeding unattested`);
-      return fail(`the pairing-code exchange was refused (HTTP ${exchangeRes.status})`);
-    }
-    const exchanged = (await exchangeRes.json()) as Record<string, unknown>;
-    const token = exchanged.session_token;
-    if (typeof token !== "string" || token.length === 0) {
-      verbose("attest: exchange response missing session_token — proceeding unattested");
-      return fail("the pairing-code exchange returned no session_token");
-    }
-    verbose("attest: owner session established");
-
-  return { ok: true, token };
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    verbose(`attest: exchange failed (${detail}) — proceeding unattested`);
-    return fail(`the pairing-code exchange failed (${detail})`);
-  }
+function isKeyFilling(problem: unknown): boolean {
+  const text = problem instanceof Error ? problem.message
+    : problem && typeof problem === "object" && "message" in problem ? String((problem as { message: unknown }).message)
+    : "";
+  return text.includes("alternate key filling");
 }
 
+type OwnedSchemaInfo = { definition: SchemaDefinition; integerFields: string[] };
+
+let ownedByWireName: Map<string, OwnedSchemaInfo> | undefined;
+function ownedInfo(wire: string): OwnedSchemaInfo | undefined {
+  ownedByWireName ??= new Map(ownedSchemas().map(({ schema }) => [
+    wireSchemaName(schema.name),
+    {
+      definition: schema,
+      integerFields: Object.entries(schema.field_types).filter(([, type]) => type === "Integer").map(([field]) => field),
+    },
+  ] as const));
+  return ownedByWireName.get(wire);
+}
+
+/** A saved hash pin cannot name a schema on the app API. The pins are `kanban/<Name>`. */
+function wireName(schemaHash: string): string {
+  const name = schemaHash.trim();
+  if (name.length === 0 || /^[a-f0-9]{64}$/.test(name)) {
+    throw new FkanbanError({
+      code: "schema_name_required",
+      message: "Kanban needs the exact schema name (kanban/<Name>). A saved hash pin cannot be used on the app API.",
+      hint: "Run `kanban init` so the config stores kanban/<Name> for each schema.",
+    });
+  }
+  return wireSchemaName(name);
+}
+
+/** Integer fields cross the wire as numbers. The app keeps them as decimal text. */
+function toWireFields(info: OwnedSchemaInfo | undefined, fields: Record<string, unknown>): Record<string, unknown> {
+  if (!info || info.integerFields.length === 0) return fields;
+  const out = { ...fields };
+  for (const name of info.integerFields) {
+    const value = out[name];
+    if (value === undefined || value === null || value === "") {
+      delete out[name];
+      continue;
+    }
+    const n = typeof value === "number" ? value : Number(String(value).trim());
+    if (!Number.isSafeInteger(n) || (typeof value === "string" && String(n) !== value.trim())) {
+      throw new FkanbanError({
+        code: "invalid_integer_field",
+        message: `${name} must be an integer (got ${JSON.stringify(value)}).`,
+        hint: "Positions are integers. Use a whole number.",
+      });
+    }
+    out[name] = n;
+  }
+  return out;
+}
+
+function fromWireFields(info: OwnedSchemaInfo | undefined, fields: Record<string, unknown>): Record<string, unknown> {
+  if (!info || info.integerFields.length === 0) return fields;
+  const out = { ...fields };
+  for (const name of info.integerFields) {
+    if (typeof out[name] === "number") out[name] = String(out[name]);
+  }
+  return out;
+}
+
+function projectRecord(fields: Record<string, unknown>, requested: readonly string[]): Record<string, unknown> {
+  if (requested.length === 0) return fields;
+  const out: Record<string, unknown> = {};
+  for (const name of requested) {
+    if (Object.hasOwn(fields, name)) out[name] = fields[name];
+  }
+  return out;
+}
+
+function textCursor(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function readProblem(result: ReadResult): { code: string; message: string } | null {
+  if ("error" in result) {
+    return { code: result.error.code, message: result.error.message || "LastDB refused the read." };
+  }
+  return null;
+}
+
+function namedFilter(filter: object): string | null {
+  const value = filter as Record<string, unknown>;
+  for (const name of ["HashKey", "HashKeys", "HashRangeKey", "HashRangeKeys", "HashRangePrefix", "HashRangeRange"]) {
+    if (value[name] !== undefined) return name;
+  }
+  return null;
+}
+
+function invalidQuery(message: string): never {
+  throw new FkanbanError({ code: "invalid_query", message });
+}
+
+function asKey(value: unknown): { hash: string; range: string | null } | null {
+  if (Array.isArray(value)) {
+    const hash = value[0];
+    const range = value[1];
+    if (typeof hash !== "string" || hash.length === 0) return null;
+    if (range === undefined || range === null || range === "") return { hash, range: null };
+    if (typeof range !== "string") return null;
+    return { hash, range };
+  }
+  if (!value || typeof value !== "object") return null;
+  const body = value as Record<string, unknown>;
+  if (typeof body.hash !== "string" || body.hash.length === 0) return null;
+  if (body.range === undefined || body.range === null || body.range === "") return { hash: body.hash, range: null };
+  if (typeof body.range !== "string") return null;
+  return { hash: body.hash, range: body.range };
+}
+
+function pointRead(schema: string, hash: string, range: string | null): ReadItem {
+  return { schema, key: { hash, range }, limit: 2 };
+}
+
+/** The range of a read through a marked field. Prefix and bounds are different forms. */
+function viaRangeSpec(range: ViaRange): SdkRange {
+  const out: Record<string, unknown> = {};
+  if (range.hash !== undefined && range.hash.length > 0) out.hash = range.hash;
+  if (range.prefix && range.prefix.length > 0) {
+    out.prefix = range.prefix;
+  } else {
+    if (range.start && range.start.length > 0) out.start = range.start;
+    if (range.end && range.end.length > 0) out.end = range.end;
+  }
+  return out as unknown as SdkRange;
+}
+
+type Plan =
+  | { mode: "points"; reads: ReadItem[] }
+  | { mode: "range"; read: ReadItem };
+
+function planFilter(wire: string, info: OwnedSchemaInfo | undefined, filter: Record<string, unknown>): Plan {
+  const kind = namedFilter(filter);
+  const hashRange = info?.definition.schema_type === "HashRange";
+  if (kind === "HashKey") {
+    const hash = filter.HashKey;
+    if (typeof hash !== "string" || hash.length === 0) invalidQuery("HashKey needs a non-empty hash.");
+    if (hashRange) return { mode: "range", read: { schema: wire, range: { hash } } };
+    return { mode: "points", reads: [pointRead(wire, hash, null)] };
+  }
+  if (kind === "HashKeys") {
+    const listed = filter.HashKeys;
+    if (!Array.isArray(listed)) invalidQuery("HashKeys needs a list of hashes.");
+    const hashes: string[] = [];
+    for (const hash of listed) {
+      if (typeof hash !== "string" || hash.length === 0) invalidQuery("HashKeys needs a list of hashes.");
+      hashes.push(hash);
+    }
+    return { mode: "points", reads: hashes.map((hash) => pointRead(wire, hash, null)) };
+  }
+  if (kind === "HashRangeKey") {
+    const key = asKey(filter.HashRangeKey);
+    if (key === null) invalidQuery("HashRangeKey needs a hash and a range.");
+    return { mode: "points", reads: [pointRead(wire, key.hash, key.range)] };
+  }
+  if (kind === "HashRangeKeys") {
+    const items = filter.HashRangeKeys;
+    if (!Array.isArray(items)) invalidQuery("HashRangeKeys needs a list of keys.");
+    const reads: ReadItem[] = [];
+    for (const item of items) {
+      const key = asKey(item);
+      if (key === null) invalidQuery("HashRangeKeys needs pairs of hash and range.");
+      reads.push(pointRead(wire, key.hash, key.range));
+    }
+    return { mode: "points", reads };
+  }
+  if (kind === "HashRangePrefix" || kind === "HashRangeRange") {
+    const raw = filter[kind];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalidQuery(`${kind} needs a hash.`);
+    const body = raw as Record<string, unknown>;
+    const hash = body.hash;
+    if (typeof hash !== "string" || hash.length === 0) invalidQuery(`${kind} needs a hash.`);
+    if (kind === "HashRangePrefix") {
+      const prefix = typeof body.prefix === "string" ? body.prefix : "";
+      return { mode: "range", read: { schema: wire, range: prefix ? { hash, prefix } : { hash } } };
+    }
+    const start = typeof body.start === "string" ? body.start : "";
+    const end = typeof body.end === "string" ? body.end : "";
+    return { mode: "range", read: { schema: wire, range: start || end ? { hash, start, end } : { hash } } };
+  }
+  return invalidQuery("The query filter is not a key or a range.");
+}
+
+type WriteRow = {
+  schemaHash: string;
+  keyHash: string;
+  rangeKey?: string | null;
+  fields: Record<string, unknown>;
+  mutationType: "create" | "update" | "delete";
+  expected?: CasExpectation;
+};
+
+type Preimage = { fields: Record<string, unknown>; revision: string };
+
 export function newNodeClient(opts: {
-  schemaFieldAliases?: FieldAliasProfiles;
-  canonicalVocabulary?: boolean;
   baseUrl: string;
   verbose?: Verbose;
-  // A non-verbose, always-visible warning sink. When attestation is skipped
-  // because the derived control socket doesn't exist, the client emits one line
-  // here so an app-isolation node's owner-verb 403 doesn't arrive out of the
-  // blue. Omit to stay silent.
   warn?: Warn;
   timeoutMs?: number;
-  // When set, the node's Unix-domain control socket. fkanban attests an owner
-  // session over it once (lazily, on the first request) and re-attests once if
-  // a request later 403s with `transport_not_attested` (a restarted node drops
-  // the in-memory session). Omit to talk to the node unattested.
+  /** The app socket the launcher passed in LASTDB_SOCKET_PATH (see `resolveSocketPath`). */
   socketPath?: string;
   // The `X-LastDB-Client` ops-attribution label. Defaults to DEFAULT_OPS_LABEL.
   // Diagnostic commands override it so their synthetic traffic is not pooled
-  // with real board work in `lastdb ops` — see nodeHeaders() for why that
-  // distinction is load-bearing rather than cosmetic.
+  // with real board work in `lastdb ops`.
   opsLabel?: string;
-  // Skip the client↔node version gate. Only `kanban doctor` sets this: doctor
-  // is the tool that DESCRIBES an old node (its `node api_version` check), so
-  // it must be allowed to look at one. Every other command keeps the gate.
-  skipApiVersionGate?: boolean;
 }): NodeClient {
-  const fieldProfiles: FieldAliasProfiles = {...opts.schemaFieldAliases};
-  const canonicalVocabulary = opts.canonicalVocabulary ?? Boolean(opts.schemaFieldAliases);
+  const fieldProfiles: FieldAliasProfiles = applicationAliasProfiles();
   const url = stripTrailingSlash(opts.baseUrl);
   const verbose = opts.verbose ?? noopVerbose;
-  const warn = opts.warn ?? noopWarn;
   const timeoutMs = opts.timeoutMs;
   const socketPath = opts.socketPath;
   const opsLabel = opts.opsLabel ?? DEFAULT_OPS_LABEL;
 
-  // Owner-session token, established lazily on the first request and shared
-  // across every subsequent call. `attesting` dedupes concurrent first-hits so
-  // we mint exactly one pairing code. `null` token = unattested (fine on a
-  // device-trust node). `lastAttestFailure` retains WHY the last attempt failed
-  // so a later `transport_not_attested` 403 can be turned into an actionable
-  // error instead of leaking the raw folddb message. `warnedNoSocket` makes the
-  // one-line skip warning fire at most once.
-  let sessionToken: string | null = null;
-  let attesting: Promise<void> | null = null;
-  let lastAttestFailure: (AttestationOutcome & { ok: false }) | null = null;
-  let warnedNoSocket = false;
-
-  const ensureAttested = async (force = false): Promise<void> => {
-    if (!socketPath) return;
-    if (sessionToken !== null && !force) return;
-    if (force) {
-      sessionToken = null;
-      attesting = null;
-    }
-    if (attesting === null) {
-      attesting = (async () => {
-        const outcome = await attestOwnerSessionDetailed(socketPath, verbose, opsLabel);
-        if (outcome.ok) {
-          sessionToken = outcome.token;
-          lastAttestFailure = null;
-        } else {
-          sessionToken = null;
-          lastAttestFailure = outcome;
-          // Surface a non-verbose skip warning the moment the socket is missing
-          // (the most common misconfiguration), so the user sees a hint before
-          // any owner verb 403s. Fire it once.
-          if (!outcome.socketExists && !warnedNoSocket) {
-            warnedNoSocket = true;
-            warn(
-              `fkanban: control socket not found at ${outcome.socketPath}; proceeding ` +
-                "unattested — owner verbs (e.g. loading schemas) will fail on an " +
-                "app-isolation node. Point fkanban at the node's control socket with " +
-                "--node-socket-path <path> or FOLDDB_SOCKET_PATH=<path>.",
-            );
-          }
-        }
-      })();
-    }
-    await attesting;
-  };
-
-  // Build the actionable error for a `transport_not_attested` 403 on an owner
-  // verb when fkanban never established an owner session. It names the cause
-  // (this node enforces app-isolation) and the remedy (point fkanban at the
-  // control socket), threading in the socket path it tried, whether that path
-  // exists, and the mint/exchange failure reason captured during attestation.
-  const attestationUnavailableError = (path: string): FkanbanError => {
-    const failure = lastAttestFailure;
-    const triedSocket = failure?.socketPath ?? socketPath;
-    let why: string;
-    if (failure) {
-      why = `fkanban tried the control socket ${failure.socketPath} but ${failure.reason}.`;
-    } else if (triedSocket) {
-      why = `fkanban tried the control socket ${triedSocket} but could not establish an owner session.`;
-    } else {
-      why = "fkanban did not have a control socket to attest over.";
-    }
-    return new FkanbanError({
-      code: "node_attestation_unavailable",
-      message:
-        `This node enforces app-isolation, so owner verbs (here: ${path}) require an ` +
-        `attested owner session over the node's control socket — bare loopback TCP can't ` +
-        `drive them. ${why}`,
-      hint:
-        "The control socket lives at <node data-dir>/folddb.sock. Point fkanban at it with " +
-        "`--node-socket-path <path>` or `FOLDDB_SOCKET_PATH=<path>` and re-run `kanban init` " +
-        "(by default fkanban looks under $LASTDB_HOME/data, else ~/.lastdb/data). Alternatively, drive the node via the desktop app " +
-        "or a browser paired with `folddb ui`.",
-    });
-  };
-
   const nodeHeaders = (): Record<string, string> => {
     // X-LastDB-Client is a best-effort ops label (not a security boundary).
-    // Mini request telemetry ranks worst offenders by this header.
-    //
-    // It must distinguish REAL board work from DIAGNOSTIC traffic, because
-    // `lastdb ops` aggregates per label and those two populations have wildly
-    // different shapes: doctor's write-probe creates and then IMMEDIATELY
-    // deletes one slug, so its writes measure its own cleanup, not board work.
-    // Pooled under one label, the probe writes once made `client=kanban`
-    // mutation averages look like the board's write-path frontier. Keeping the
-    // labels separate stops that misreading.
-    const h: Record<string, string> = {
-      "X-LastDB-Client": opsLabel,
-    };
-    if (sessionToken !== null) h["X-Folddb-Session"] = sessionToken;
-    // Opt-in. The node returns x-lastdb-read-receipt only when this header is set.
-    if (process.env.LASTDB_READ_RECEIPT === "1") h["x-lastdb-read-receipt"] = "1";
-    return h;
+    // Mini request telemetry ranks worst offenders by this header. It must
+    // distinguish REAL board work from DIAGNOSTIC traffic.
+    return { "X-LastDB-Client": opsLabel };
   };
 
-  // True when a node response is the app-isolation "your transport isn't
-  // attested" rejection — the signal to (re-)pair and retry once.
-  const isNotAttested = (status: number, body: unknown): boolean =>
-    status === 403 && bodyError(body) === "transport_not_attested";
-
-  // The client↔node version gate (app-sdk "Version handshake"). Resolved ONCE
-  // per client before the first request on either wire path (the SDK
-  // transport and `callJson`). With `MIN_LASTDB_API_VERSION` = 0 it resolves
-  // without IO; with a positive floor it reads `GET /api/version` and throws
-  // the SDK's NodeTooOldError — one line that names the fix — so a kanban
-  // newer than the node stops before its first write, not on a bare 400
-  // after it. The version route and `/health` are exempt (they ARE the gate).
-  let apiVersionGate: Promise<void> | null = null;
-  const requireNodeApiVersion = (path: string): Promise<void> => {
-    if (isVersionGateExempt(path)) return Promise.resolve();
-    apiVersionGate ??=
-      MIN_LASTDB_API_VERSION > 0 && !opts.skipApiVersionGate
-        ? gateOnNodeApiVersion(dataClient())
-        : Promise.resolve();
-    return apiVersionGate;
-  };
-
-  const sdkTransport: SdkTransport = {
+  const rawTransport: SdkTransport = {
     target: socketPath ? `unix:${socketPath}` : url,
     async send(
       method: "GET" | "POST",
       path: string,
       options: { headers?: Record<string, string>; body?: unknown } = {},
     ): Promise<{ status: number; body: unknown }> {
-      await requireNodeApiVersion(path);
-      await ensureAttested();
       const sendOnce = async () => {
         const { res, readBody } = await verboseFetch({
           baseUrl: url,
           path,
           method,
-          body: encodeFieldRequest(path, options.body, fieldProfiles),
+          body: options.body,
           verbose,
           service: "node",
           headers: { ...nodeHeaders(), ...(options.headers ?? {}) },
@@ -758,23 +588,13 @@ export function newNodeClient(opts: {
           socketPath,
         });
         const parsed = await readBody();
-        return { status: res.status, body:decodeFieldReply(path, options.body, parsed, fieldProfiles) };
+        return { status: res.status, body: parsed };
       };
-      // A deadline expiry on a read is backpressure, not a verdict — re-send it
-      // once. Writes are excluded: a timed-out mutation may still land.
+      // A deadline expiry on a read is backpressure, not a verdict: re-send it once.
+      // Writes are excluded: a timed-out write may still land.
       const doFetch = () =>
-        withTimeoutRetry(
-          sendOnce,
-          isSideEffectFreeRequest(method, path),
-          verbose,
-          `${method} ${path}`,
-        );
+        withTimeoutRetry(sendOnce, isSideEffectFreeRequest(method, path), verbose, `${method} ${path}`);
       let result = await doFetch();
-      if (isNotAttested(result.status, result.body) && socketPath) {
-        verbose("node: transport_not_attested — re-pairing owner session and retrying");
-        await ensureAttested(true);
-        result = await doFetch();
-      }
       for (
         let attempt = 1;
         attempt <= BUSY_RETRY_MAX && isTransientBusy(result.status, result.body);
@@ -788,632 +608,332 @@ export function newNodeClient(opts: {
         await sleep(wait);
         result = await doFetch();
       }
-      if (isNotAttested(result.status, result.body) && sessionToken === null) {
-        throw attestationUnavailableError(path);
-      }
       return result;
     },
   };
 
-  const sdkStoreKey = capabilityStoreKey(FKANBAN_APP_ID, sdkTransport.target);
-  let sdkClient: LastDbClient | null = null;
-  const dataClient = (): LastDbClient => {
-    sdkClient ??= new LastDbClient(
-      FKANBAN_APP_ID,
-      sdkTransport,
-      noopCapabilityStore,
-      null,
-      sdkStoreKey,
-      sdkTransport.target,
-    );
-    return sdkClient;
+  const sdk = new LastDbClient(KANBAN_APP_ID, fieldAliasTransport(rawTransport, fieldProfiles));
+
+  const sdkRead = async (reads: ReadItem[]): Promise<ReadResult[]> => {
+    if (reads.length === 0) return [];
+    const out: ReadResult[] = [];
+    for (let start = 0; start < reads.length; start += APP_READ_BATCH) {
+      const chunk = reads.slice(start, start + APP_READ_BATCH);
+      let results: ReadResult[] = [];
+      // A read through a field whose key LastDB is still filling waits on the
+      // node, then is refused with a retryable answer. Send it again.
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          results = await sdk.read(chunk);
+        } catch (err) {
+          if (attempt < ALTERNATE_KEY_FILLING_ATTEMPTS && isKeyFilling(err)) continue;
+          throw mapSdkDataError(err, url, "POST", "/v1/read", socketPath);
+        }
+        if (attempt < ALTERNATE_KEY_FILLING_ATTEMPTS && results.some((result) => isKeyFilling(readProblem(result)))) continue;
+        break;
+      }
+      if (results.length !== chunk.length) {
+        throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned an incomplete read." });
+      }
+      out.push(...results);
+    }
+    return out;
   };
 
-  const sdkDataPath = async <T>(path: string, fn: (client: LastDbClient) => Promise<T>): Promise<T> => {
-    try {
-      return await fn(dataClient());
-    } catch (err) {
-      throw mapSdkDataError(err, url, "POST", path, socketPath);
+  const sdkWrite = async (mutations: WriteItem[]): Promise<void> => {
+    for (let start = 0; start < mutations.length; start += APP_WRITE_BATCH) {
+      const chunk = mutations.slice(start, start + APP_WRITE_BATCH);
+      try {
+        verbose(`→ NODE POST /v1/write count=${chunk.length}`);
+        const written = await sdk.write(chunk);
+        if (written.status !== "applied") {
+          throw new FkanbanError({
+            code: "write_pending",
+            message: "LastDB did not apply the write directly. This app writes only to the personal database.",
+          });
+        }
+        verbose(`← NODE POST /v1/write written=${written.written}`);
+      } catch (err) {
+        throw mapSdkDataError(err, url, "POST", "/v1/write", socketPath);
+      }
     }
   };
 
-  /**
-   * Page a `/api/query` read to completion.
-   *
-   * Offset and cursor are BOTH supported, and the cursor is never trusted
-   * blindly. On this node `/api/query` stamps a `next_cursor` onto reads that
-   * cannot honor one: `can_push_down` requires `filter.is_none()`, so every
-   * key-restricted read (`HashKey` / `HashRangeKey` / `HashRangePrefix` — i.e.
-   * every product read fkanban makes) lands on the offset-paged fallback and
-   * still comes back advertising a cursor. Handing that cursor back re-serves
-   * the SAME page with the SAME cursor, forever. Verified against the live
-   * primary on a hash-key read of 1251 rows: page 1
-   * returns 1000 rows + cursor C; sending C returns byte-identical rows and
-   * cursor C again. A cursor-preferring loop therefore never terminates — it
-   * runs to whatever row cap it has, ~1000 requests per logical read.
-   *
-   * So: if the node hands back the cursor it was just given while still
-   * claiming `has_more`, treat the cursor as unhonored, discard that duplicate
-   * page, and finish the drain by offset — which is correct on this node
-   * (offset=1000 on that same partition returns the remaining 251 rows).
-   *
-   * This is deliberately a FALLBACK, not a refusal. lastdb-app-sdk 0.3.0 turns
-   * the same condition into a thrown `QueryPaginationError`, which would take a
-   * board that is merely slow and make it unreadable; and it is version-neutral
-   * — a node that honors cursors advances them, so the guard never fires and
-   * genuine cursor paging (the unfiltered full-scan push-down) is untouched.
-   * The node-side fix is fold #1028, which is merged but not yet on the running
-   * primary; this guard is what makes fkanban correct either way.
-   */
-  const queryAllPaged = async (opts: {
-    schemaHash: string;
-    fields: string[];
-    filter?: QueryFilter;
-  }): Promise<QueryResponse> => {
-    const pageSize = queryPageSize(opts.fields.length || Object.keys(fieldProfiles[opts.schemaHash] ?? {}).length);
-    const rows: SdkQueryResult["rows"] = [];
-    let schema = "";
-    let rowCount = 0;
-    let page: SdkQueryResult["page"] = null;
-    let offset = 0;
-    let cursor: KeyValue | null = null;
-    let cursorUnhonored = false;
-    // Row identities seen so far, for the OFFSET path's no-progress guard
-    // below. Same key function the final de-dup uses, so "new" here means
-    // exactly what "distinct" means in the returned result.
-    const seenRowKeys = new Set<string>();
+  /** Not found for a record is an empty result. A missing schema is a setup error. */
+  const takeRecords = (
+    result: ReadResult, wire: string, fields: readonly string[],
+  ): { rows: QueryRow[]; nextCursor: string | null } => {
+    const problem = readProblem(result);
+    if (problem) {
+      if (problem.code === "not_found" && !/schema/i.test(problem.message)) return { rows: [], nextCursor: null };
+      throw mapNodeError(problem.code === "not_found" ? 404 : 400,
+        { error: { code: problem.code, message: problem.message } }, `/v1/read (${wire})`);
+    }
+    if (!("records" in result)) {
+      throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned keys for a record read." });
+    }
+    const info = ownedInfo(wire);
+    return {
+      rows: result.records.map((record: SdkRecord): QueryRow => ({
+        fields: projectRecord(fromWireFields(info, record.record as Record<string, unknown>), fields),
+        key: { hash: record.key.hash, range: record.key.range },
+        revision: record.revision,
+      })),
+      nextCursor: textCursor(result.next_cursor),
+    };
+  };
 
-    const sameCursor = (a: KeyValue | null, b: KeyValue | null): boolean =>
-      a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b);
+  const drainRange = async (read: ReadItem, wire: string, fields: string[]): Promise<QueryRow[]> => {
+    const rows: QueryRow[] = [];
+    const seen = new Set<string>();
+    const seenCursors = new Set<string>();
+    let cursor: string | null = null;
+    for (let page = 0; page < QUERY_PAGE_LIMIT; page++) {
+      const request: ReadItem = cursor ? { ...read, limit: 100, cursor } : { ...read, limit: 100 };
+      const [result] = await sdkRead([request]);
+      if (!result) throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned an incomplete read." });
+      const taken = takeRecords(result, wire, fields);
+      for (const row of taken.rows) {
+        const id = recordDedupKey(row);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        rows.push(row);
+      }
+      if (!taken.nextCursor) return rows;
+      if (seenCursors.has(taken.nextCursor) || taken.rows.length === 0) {
+        throw new FkanbanError({ code: "query_pagination_stalled", message: "LastDB repeated a read cursor." });
+      }
+      seenCursors.add(taken.nextCursor);
+      cursor = taken.nextCursor;
+    }
+    throw new FkanbanError({ code: "query_pagination_incomplete", message: `The query exceeded ${QUERY_PAGE_LIMIT} pages.` });
+  };
 
-    try {
-      for (;;) {
-        const sentCursor = cursor;
-        const body: Record<string, unknown> = {
-          schema_name: opts.schemaHash,
-          fields: opts.fields,
-          limit: pageSize,
-          ...(opts.filter !== undefined ? { filter: opts.filter as JsonValue } : {}),
-          ...(cursor === null ? { offset } : { cursor }),
-        };
-        const res = await sdkTransport.send("POST", "/api/query", {
-          body,
-        });
-        if (res.status !== 200) {
-          throw mapNodeError(res.status, res.body, "/api/query");
+  /** The stored records of the rows' keys, one batched read. */
+  const readPreimages = async (rows: WriteRow[]): Promise<Map<string, Preimage>> => {
+    const found = new Map<string, Preimage>();
+    const distinct = new Map<string, WriteRow>();
+    for (const row of rows) distinct.set(coordinateId(row), row);
+    const entries = [...distinct.entries()];
+    const results = await sdkRead(entries.map(([, row]) =>
+      pointRead(wireName(row.schemaHash), row.keyHash, row.rangeKey ? row.rangeKey : null)));
+    entries.forEach(([id, row], index) => {
+      const wire = wireName(row.schemaHash);
+      const taken = takeRecords(results[index]!, wire, []);
+      if (taken.rows.length > 1) {
+        throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned more than one record for a key." });
+      }
+      const hit = taken.rows[0];
+      if (!hit) return;
+      if (!hit.revision) throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned a record with no revision." });
+      found.set(id, { fields: hit.fields, revision: hit.revision });
+    });
+    return found;
+  };
+
+  const casConflict = (row: WriteRow, current: Preimage | undefined): FkanbanError => {
+    const expected = row.expected!;
+    const actual = current ? current.fields[expected.field] ?? null : null;
+    return new FkanbanError({
+      code: "cas_conflict",
+      message: `The ${row.schemaHash} ${row.mutationType} precondition did not hold ` +
+        `(${current ? "record present" : "record absent"}, ${expected.type} ${expected.field}).`,
+      cause: { schema: row.schemaHash, field: expected.field, expected: expected.type === "value" ? expected.value : null, actual },
+    });
+  };
+
+  /** Read the records, check each guard, merge the fields, and write one atomic list. */
+  const writeRows = async (rows: WriteRow[]): Promise<void> => {
+    if (rows.length === 0) return;
+    for (let attempt = 1; ; attempt += 1) {
+      const preimages = await readPreimages(rows);
+      const planned = new Map<string, { row: WriteRow; fields: Record<string, unknown>; deleting: boolean }>();
+      for (const row of rows) {
+        const id = coordinateId(row);
+        const current = preimages.get(id);
+        // Each guard is checked against the record as read, not against this list's earlier fields.
+        if (row.expected?.type === "absent" && current?.fields[row.expected.field] != null) throw casConflict(row, current);
+        if (row.expected?.type === "value" && !sameValue(current?.fields[row.expected.field], row.expected.value)) throw casConflict(row, current);
+        const previous = planned.get(id);
+        if (previous && (previous.deleting || row.mutationType === "delete")) {
+          throw new FkanbanError({ code: "invalid_write_batch", message: "A delete cannot share a key with another write in one batch." });
         }
-        const parsed = parseQueryResponse(res.body);
-
-        const pageHasMore = parsed.page !== null
-          ? parsed.page.hasMore
-          : parsed.rows.length >= pageSize;
-        const nextCursor = parsed.page?.nextCursor ?? null;
-
-        // The node returned the cursor it was just handed and still claims more
-        // rows: the cursor is advertised but not honored. Drop this duplicate
-        // page (it repeats what `rows` already holds) and resume by offset.
-        if (pageHasMore && sameCursor(nextCursor, sentCursor)) {
-          verbose(
-            "node: /api/query returned an unadvancing next_cursor — " +
-              "falling back to offset paging for this read",
-          );
-          cursorUnhonored = true;
-          cursor = null;
-          offset = rows.length;
+        if (row.mutationType === "delete") {
+          planned.set(id, { row, fields: {}, deleting: true });
+        } else {
+          planned.set(id, { row: previous?.row ?? row, fields: { ...(previous?.fields ?? current?.fields ?? {}), ...row.fields }, deleting: false });
+        }
+      }
+      const mutations: WriteItem[] = [];
+      for (const [id, item] of planned) {
+        const current = preimages.get(id);
+        const wire = wireName(item.row.schemaHash);
+        const key = { hash: item.row.keyHash, range: item.row.rangeKey ? item.row.rangeKey : null };
+        if (item.deleting) {
+          if (current) mutations.push({ op: "delete", schema: wire, key, revision: current.revision });
           continue;
         }
-
-        schema = parsed.schema || schema;
-        rowCount = parsed.page?.totalCount ?? parsed.rowCount ?? rowCount;
-        page = parsed.page;
-        rows.push(...parsed.rows);
-
-        // How much of this page was information we did not already have.
-        // Counted per row rather than per page so duplicates WITHIN one page
-        // (measured at 164 of page 1's 537 rows) do not read as progress.
-        let freshRows = 0;
-        for (const row of parsed.rows) {
-          const key = recordDedupKey(queryRowFromSdk(row));
-          if (!seenRowKeys.has(key)) freshRows++;
-          seenRowKeys.add(key);
-        }
-
-        if (!pageHasMore) break;
-        if (rows.length >= QUERY_ROW_LIMIT || parsed.rows.length === 0) {
-          throw new FkanbanError({ code: "query_read_incomplete",
-            message: "The query still has records after its complete-read limit or an empty page." });
-        }
-
-        // A repeated offset page does not prove complete membership.
-        if (freshRows === 0) {
-          throw new FkanbanError({ code: "query_cursor_stalled",
-            message: "The query repeats a page while more records remain." });
-        }
-
-        cursor = cursorUnhonored ? null : nextCursor;
-        if (cursor === null) offset = rows.length;
+        const record = toWireFields(ownedInfo(wire), item.fields) as WriteItem extends { record: infer R } ? R : never;
+        mutations.push(current
+          ? { op: "replace", schema: wire, key, revision: current.revision, record }
+          : { op: "create", schema: wire, key, record });
       }
-    } catch (err) {
-      throw mapSdkDataError(err, url, "POST", "/api/query", socketPath);
+      try {
+        await sdkWrite(mutations);
+        return;
+      } catch (err) {
+        // Another writer changed a record between the read and the write. Read again and merge again.
+        if (attempt < WRITE_CONFLICT_ATTEMPTS && err instanceof FkanbanError && err.code === "cas_conflict"
+            && isWriteConflict(err)) {
+          await sleep(25 * attempt + Math.floor(Math.random() * 50));
+          continue;
+        }
+        throw err;
+      }
     }
-
-    return queryResponseFromSdk({ schema, rowCount, rows, page });
   };
 
-  const appSearch = async (query: string, searchOpts?: AppSearchOptions): Promise<AppSearchHit[]> => {
-    const result = await sdkDataPath("/api/app/search", (client) =>
-      client.search(query, { k: searchOpts?.k ?? 50 }),
-    );
-    return appSearchHitsFromSdkSearch(result);
-  };
-
-  const callJson = async (
-    path: string,
-    method: "GET" | "POST",
-    body?: unknown,
-  ): Promise<{ status: number; body: unknown }> => {
-    await requireNodeApiVersion(path);
-    await ensureAttested();
-    const sendOnce = async () => {
-      const { res, readBody } = await verboseFetch({
-        baseUrl: url,
-        path,
-        method,
-        body:encodeFieldRequest(path,body,fieldProfiles),
-        verbose,
-        service: "node",
-        headers: nodeHeaders(),
-        timeoutMs,
-        socketPath,
+  const queryRows = async (
+    { schemaHash, fields, filter, rawKeyEvidence }: { schemaHash: string; fields: string[]; filter?: QueryFilter; rawKeyEvidence?: boolean },
+  ): Promise<QueryResponse> => {
+    const wire = wireName(schemaHash);
+    if (!filter) {
+      throw new FkanbanError({
+        code: "full_scan_not_allowed",
+        message: `queryAll on schema ${wire} has no key filter. Name a key, a range, or list the keys first.`,
       });
-      const parsed = await readBody();
-      return { status: res.status, body:decodeFieldReply(path,body,parsed,fieldProfiles) };
-    };
-    // Same policy as the SDK transport: re-send a timed-out READ once. The
-    // control plane is mostly GETs (status, auto-identity, schema list), which
-    // this classifies as retryable; `/api/setup/bootstrap` is a POST and is not.
-    const doFetch = () =>
-      withTimeoutRetry(
-        sendOnce,
-        isSideEffectFreeRequest(method, path),
-        verbose,
-        `${method} ${path}`,
-      );
-    let result = await doFetch();
-    if (isNotAttested(result.status, result.body) && socketPath) {
-      // Stale in-memory session (node restarted) — re-pair once and retry.
-      verbose("node: transport_not_attested — re-pairing owner session and retrying");
-      await ensureAttested(true);
-      result = await doFetch();
     }
-    // Transient backpressure (HTTP 503 "node is busy") is self-resolving: the
-    // node rejected the request (never applied it) and asked us to retry. Retry
-    // up to BUSY_RETRY_MAX times with bounded backoff — safe for reads (pure)
-    // and writes (slug-keyed upserts; a rejected request can't double-apply).
-    // `node_not_provisioned` 503s are excluded by `isTransientBusy` (retrying
-    // never helps), as are all non-503 mappings.
-    for (
-      let attempt = 1;
-      attempt <= BUSY_RETRY_MAX && isTransientBusy(result.status, result.body);
-      attempt++
-    ) {
-      const wait = busyBackoffMs(attempt, result.body);
-      verbose(
-        `node: transient 503 backpressure (${bodyError(result.body) ?? "busy"}) — ` +
-          `retry ${attempt}/${BUSY_RETRY_MAX} after ${wait}ms`,
-      );
-      await sleep(wait);
-      result = await doFetch();
+    if (rawKeyEvidence) {
+      // Only a bounded known-key read may serve as raw key evidence.
+      const keys = (filter as unknown as { HashRangeKeys?: unknown })?.HashRangeKeys;
+      if (!Array.isArray(keys) || !keys.length || keys.length > 256
+          || keys.some((k) => !Array.isArray(k) || k.length !== 2 || typeof k[0] !== "string" || !k[0] || k[1] !== "")) {
+        throw new FkanbanError({ code: "guarded_read_scope", message: "Raw key evidence requires at most 256 exact canonical HashRangeKeys." });
+      }
     }
-    // Still rejected as un-attested after any re-pair: fkanban could not stand up
-    // an owner session for this app-isolation node. Replace the raw folddb 403
-    // with an actionable error that names the socket + the --node-socket-path /
-    // FOLDDB_SOCKET_PATH remedy (instead of leaking transport_not_attested).
-    if (isNotAttested(result.status, result.body) && sessionToken === null) {
-      throw attestationUnavailableError(path);
+    const plan = planFilter(wire, ownedInfo(wire), filter as Record<string, unknown>);
+    let rows: QueryRow[];
+    if (plan.mode === "points") {
+      const results = await sdkRead(plan.reads);
+      rows = [];
+      const seen = new Set<string>();
+      for (const result of results) {
+        const taken = takeRecords(result, wire, fields);
+        if (taken.rows.length > 1) {
+          throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned more than one record for a key." });
+        }
+        for (const row of taken.rows) {
+          const id = recordDedupKey(row);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          rows.push(row);
+        }
+      }
+    } else {
+      rows = await drainRange(plan.read, wire, fields);
     }
-    return result;
+    return { ok: true, results: rows, total_count: rows.length, returned_count: rows.length };
   };
-
-  // Hoisted out of the returned object literal so sibling methods can call it.
-  // `updateRecords` needs it because the vendored SDK carries no batch verb,
-  // and the object cannot reference itself from inside its own literal.
-  const rawCallImpl = async (method: string, path: string, body?: unknown, maxResponseBytes?: number): Promise<RawResponse> => {
-    await ensureAttested();
-    const doFetch = async () =>
-      verboseFetch({
-        baseUrl: url,
-        path,
-        method,
-        body:encodeFieldRequest(path,body,fieldProfiles),
-        verbose,
-        service: "node",
-        headers: nodeHeaders(),
-        timeoutMs,
-        socketPath,
-        maxResponseBytes,
-      });
-    let { res, readBody } = await doFetch();
-    let text = await readBody({ asText: true });
-    if (res.status === 403 && bodyError(parseJsonSafe(text)) === "transport_not_attested" && socketPath) {
-      verbose("node: transport_not_attested — re-pairing owner session and retrying");
-      await ensureAttested(true);
-      ({ res, readBody } = await doFetch());
-      text = await readBody({ asText: true });
-    }
-    if (
-      res.status === 403 &&
-      bodyError(parseJsonSafe(text)) === "transport_not_attested" &&
-      sessionToken === null
-    ) {
-      throw attestationUnavailableError(path);
-    }
-    const original = parseJsonSafe(text);
-    const json = decodeFieldReply(path,body,original,fieldProfiles);
-    return { status: res.status, headers: res.headers, body:json === original ? text : JSON.stringify(json), json };
-  };
-
-  /**
-   * The one place `/api/mutations/batch` is spoken to.
-   *
-   * The vendored SDK has no batch verb, so this goes over `rawCall`. The wire
-   * type is fold's `Operation`, which is
-   * `#[serde(tag = "type", deny_unknown_fields)]` — an extra or misspelled key
-   * is a 400, not a silently dropped field, so the shape below is exact rather
-   * than best-effort.
-   *
-   * `updateRecords` and `deleteRecords` differ by two things only: the
-   * `mutation_type` they name and whether they carry fields. Sharing the
-   * envelope means a wire-shape fix reaches both, which is the failure the
-   * split invited — the delete verb did not exist for as long as it did partly
-   * because adding it looked like duplicating this object.
-   */
-  const mutationsBatch = async (
-    rows: Array<{
-      schemaHash: string;
-      keyHash: string;
-      rangeKey?: string | null;
-      fields: Record<string, unknown>;
-      mutationType: "update" | "delete";
-      expected?: CasExpectation;
-      durability?: "durable";
-    }>,
-  ): Promise<void> => {
-    if (rows.length === 0) return;
-    const ops = rows.map((row) => ({
-      type: "mutation",
-      schema: row.schemaHash,
-      fields_and_values: row.fields,
-      key_value: {
-        hash: row.keyHash,
-        range: row.rangeKey === undefined ? null : row.rangeKey,
-      },
-      mutation_type: row.mutationType,
-      ...(row.expected !== undefined ? { expected: row.expected } : {}),
-      ...(row.durability !== undefined ? { durability: row.durability } : {}),
-    }));
-    const res = await rawCallImpl("POST", "/api/mutations/batch", ops);
-    if (res.status !== 200) {
-      throw mapNodeError(res.status, res.json ?? res.body, "/api/mutations/batch");
-    }
-    if (rows.some(row => row.durability === "durable") &&
-        (res.json as { durability?: string } | undefined)?.durability !== "durable") {
-      throw new FkanbanError({code:"durability_not_confirmed",message:"The batch response did not confirm durable acknowledgement. Do not retry unguarded."});
-    }
-  };
-
-  let canonicalReadiness: Promise<void> | undefined;
-  const requireCanonicalHome = (): Promise<void> => canonicalReadiness ??= (async () => {
-    const {status,body} = await callJson("/api/schemas","GET");
-    if (status !== 200) throw mapNodeError(status,body,"/api/schemas");
-    const catalog = body as Record<string,unknown>;
-    if (!Array.isArray(catalog.schemas)) throw new FkanbanError({code:"schema_catalog_invalid",message:"Cannot confirm the local schema format before declaration."});
-    if (catalog.schemas.some((item) => item && typeof item === "object" && item.owner_app_id === "fkanban" && Array.isArray(item.fields) && item.fields.some((field:unknown) => ["slug","board"].includes(String(field))))) {
-      throw new FkanbanError({code:"canonical_migration_required",message:"This home uses legacy work fields. An explicit data migration is required before canonical schema publication."});
-    }
-  })();
 
   return {
     baseUrl: url,
-    nodeVersion() {
-      return dataClient().version();
+    async createRecord({ schemaHash, fields, keyHash, rangeKey, expected }) {
+      await writeRows([{ schemaHash, fields, keyHash, rangeKey, expected, mutationType: "create" }]);
     },
-    async autoIdentity() {
-      const { status, body } = await callJson("/api/system/auto-identity", "GET");
-      if (status === 200) {
-        const uh = body && typeof body === "object" ? (body as Record<string, unknown>).user_hash : undefined;
-        if (typeof uh !== "string" || uh.length === 0) {
-          throw new FkanbanError({
-            code: "bootstrap_no_user_hash",
-            message: "The node is provisioned but did not return a user_hash.",
-          });
-        }
-        return { provisioned: true, userHash: uh };
-      }
-      if (status === 503) {
-        return { provisioned: false, reason: bodyError(body) ?? "node_not_provisioned" };
-      }
-      throw mapNodeError(status, body, "/api/system/auto-identity");
-    },
-    async bootstrap(name) {
-      const { status, body } = await callJson("/api/setup/bootstrap", "POST", { name });
-      if (status === 200) {
-        const uh = body && typeof body === "object" ? (body as Record<string, unknown>).user_hash : undefined;
-        if (typeof uh !== "string" || uh.length === 0) {
-          throw new FkanbanError({
-            code: "bootstrap_no_user_hash",
-            message: "Bootstrap succeeded but the node did not return a user_hash.",
-          });
-        }
-        return { userHash: uh };
-      }
-      throw mapNodeError(status, body, "/api/setup/bootstrap");
-    },
-    async loadSchemas(schemas?: string[]) {
-      // Scope the load when a non-empty list is given (parity with brain /
-      // fold #877): each entry is a canonical identity hash or a
-      // descriptive_name. Empty / omitted → full published catalog (slow).
-      const scope = (schemas ?? []).filter((s) => typeof s === "string" && s.length > 0);
-      const reqBody = scope.length > 0 ? { schemas: scope } : undefined;
-      const { status, body } = await callJson("/api/schemas/load", "POST", reqBody);
-      // A format 10 node serves this route only on its retired second socket,
-      // so its owner socket answers 404. Say what is needed instead of a bare 404.
-      if (status === 404) {
-        throw new FkanbanError({
-          code: "schema_load_unavailable",
-          message:
-            "This LastDB node does not serve POST /api/schemas/load on its owner socket " +
-            `${socketPath ?? "(folddb.sock)"}.`,
-          hint:
-            "Upgrade the node to home format 11 (EdgeVector/lastdb PR 1158), which serves " +
-            "schema load on folddb.sock, or make sure the schemas are already loaded.",
-          cause: body,
-        });
-      }
-      if (status !== 200) throw mapNodeError(status, body, "/api/schemas/load");
-      const b = body as Record<string, unknown>;
-      const failed = Array.isArray(b.failed_schemas) ? (b.failed_schemas as string[]) : [];
-      return {
-        available_schemas_loaded: numField(b, "available_schemas_loaded"),
-        schemas_loaded_to_db: numField(b, "schemas_loaded_to_db"),
-        failed_schemas: failed,
-      };
-    },
-    async listSchemas() {
-      const { status, body } = await callJson("/api/schemas", "GET");
-      if (status !== 200) throw mapNodeError(status, body, "/api/schemas");
-      const b = body as Record<string, unknown>;
-      const raw = Array.isArray(b.schemas) ? (b.schemas as Record<string, unknown>[]) : [];
-      return raw.map((schema) => {
-        const s = localSchemaMetadata(schema,fieldProfiles);
-        return ({
-        name: typeof s.name === "string" ? s.name : "",
-        descriptive_name: typeof s.descriptive_name === "string" ? s.descriptive_name : "",
-        owner_app_id: typeof s.owner_app_id === "string" ? s.owner_app_id : "",
-        fields: Array.isArray(s.fields)
-          ? (s.fields as unknown[]).filter((v): v is string => typeof v === "string")
-          : [],
-        key: readKeyLayout(s.key),
-        state: typeof s.state === "string" && s.state.length > 0 ? s.state : null,
-      }); });
-    },
-    async getSchema(schemaHash: string) {
-      const path = `/api/schema/${encodeURIComponent(schemaHash)}`;
-      const { status, body } = await callJson(path, "GET");
-      if (status !== 200) throw mapNodeError(status, body, path);
-      const b = body as Record<string, unknown>;
-      const s = localSchemaMetadata((b.schema && typeof b.schema === "object" ? b.schema : b) as Record<string, unknown>,fieldProfiles,schemaHash);
-      const keyRaw = s.key && typeof s.key === "object" ? (s.key as Record<string, unknown>) : {};
-      return {
-        name: typeof s.name === "string" ? s.name : schemaHash,
-        descriptive_name: typeof s.descriptive_name === "string" ? s.descriptive_name : "",
-        owner_app_id: typeof s.owner_app_id === "string" ? s.owner_app_id : "",
-        schema_type: typeof s.schema_type === "string" ? s.schema_type : "",
-        key: {
-          hash_field: typeof keyRaw.hash_field === "string" ? keyRaw.hash_field : "",
-          range_field: typeof keyRaw.range_field === "string" ? keyRaw.range_field : null,
-        },
-        fields: Array.isArray(s.fields)
-          ? (s.fields as unknown[]).filter((v): v is string => typeof v === "string")
-          : [],
-      };
-    },
-    async declareAppSchema(appId, schema) {
-      const local = schema as unknown as SchemaDefinition;
-      if (canonicalVocabulary) {
-        await requireCanonicalHome();
-        schema = canonicalSchema(local) as unknown as Record<string,unknown>;
-      }
-      if (schema.alternate_keys !== undefined) schema = { ...schema, alternate_keys: alternateKeyWire(schema.alternate_keys) };
-      const { status, body } = await callJson("/api/apps/declare-schema", "POST", {
-        app_id: appId,
-        schema,
-      });
-      if (status !== 200) throw mapNodeError(status, body, "/api/apps/declare-schema");
-      const b = body as Record<string, unknown>;
-      const canonical = typeof b.canonical === "string" ? b.canonical : "";
-      const schemaName = typeof b.schema === "string" ? b.schema : "";
-      const identityHash = typeof b.identity_hash === "string" ? b.identity_hash : undefined;
-      if(!identityHash||!/^[a-f0-9]{64}$/.test(identityHash)
-        ||b.app_id!==appId||b.schema_name!==`${appId}/${local.name}`)throw new FkanbanError({code:"owned_schema_receipt_invalid",message:"The declaration did not confirm the exact owned app schema."});
-      const resolution = typeof b.resolution === "string" ? b.resolution : "";
-      const auditEventId = typeof b.audit_event_id === "string" ? b.audit_event_id : undefined;
-      const explicitBindRejected = b.bind_eligible === false;
-      if (!canonical || !schemaName || !resolution || explicitBindRejected) {
-        throw new FkanbanError({
-          code: "app_schema_declare_bad_response",
-          message: `Node /api/apps/declare-schema returned an incomplete response: ${JSON.stringify(body).slice(0, 300)}.`,
-          hint: "Upgrade the node or inspect the app-schema declaration response. F-Kanban binds only schemas Mini accepts as app-declared catalog identities.",
-        });
-      }
-      if (canonicalVocabulary) Object.assign(fieldProfiles, profilesFor(local,[canonical,schemaName,identityHash ?? ""]));
-      return {
-        app_id: typeof b.app_id === "string" ? b.app_id : appId,
-        schema: schemaName,
-        canonical, identityHash,
-        resolution,
-        decision: typeof b.decision === "string" ? b.decision : undefined,
-        auditEventId,
-        bindEligible: true,
-      };
-    },
-    async createRecord({ schemaHash, fields, keyHash, rangeKey, expected, durability }) {
-      await sdkDataPath("/api/mutation", (client) =>
-        client.mutate(schemaHash, {
-          mutationType: "create",
-          fields: fields as RowFields,
-          key: recordKey(keyHash, rangeKey),
-          ...(expected !== undefined ? { expected } : {}),
-          ...(durability !== undefined ? { durability } : {}),
-        }),
-      );
-    },
-    async updateRecord({ schemaHash, fields, keyHash, rangeKey, expected, durability }) {
-      await sdkDataPath("/api/mutation", (client) =>
-        client.mutate(schemaHash, {
-          mutationType: "update",
-          fields: fields as RowFields,
-          key: recordKey(keyHash, rangeKey),
-          ...(expected !== undefined ? { expected } : {}),
-          ...(durability !== undefined ? { durability } : {}),
-        }),
-      );
+    async updateRecord({ schemaHash, fields, keyHash, rangeKey, expected }) {
+      await writeRows([{ schemaHash, fields, keyHash, rangeKey, expected, mutationType: "update" }]);
     },
     async deleteRecord({ schemaHash, keyHash, rangeKey }) {
-      await sdkDataPath("/api/mutation", (client) =>
-        client.mutate(schemaHash, {
-          mutationType: "delete",
-          fields: {},
-          key: recordKey(keyHash, rangeKey),
-        }),
-      );
+      await writeRows([{ schemaHash, fields: {}, keyHash, rangeKey, mutationType: "delete" }]);
     },
     async updateRecords(rows) {
-      // `mutation_type: "update"` covers create too: an update against an
-      // absent row is an upsert storing what is sent.
-      await mutationsBatch(rows.map((row) => ({
-        schemaHash: row.schemaHash,
-        keyHash: row.keyHash,
-        rangeKey: row.rangeKey,
-        fields: row.fields,
-        expected: row.expected,
-        durability: row.durability,
-        mutationType: "update" as const,
+      await writeRows(rows.map((row) => ({
+        schemaHash: row.schemaHash, fields: row.fields, keyHash: row.keyHash, rangeKey: row.rangeKey,
+        expected: row.expected, mutationType: "update" as const,
       })));
     },
     async deleteRecords(rows) {
-      // A delete carries no fields. The single-record route sends `fields: {}`
-      // for the same reason and the node validates the two identically, so an
-      // empty map here is the shape it already accepts, not a special case.
-      await mutationsBatch(rows.map((row) => ({
-        schemaHash: row.schemaHash,
-        keyHash: row.keyHash,
-        rangeKey: row.rangeKey,
-        fields: {},
-        mutationType: "delete" as const,
+      await writeRows(rows.map((row) => ({
+        schemaHash: row.schemaHash, fields: {}, keyHash: row.keyHash, rangeKey: row.rangeKey, mutationType: "delete" as const,
       })));
     },
-    async listRecordKeys(schemaHash, opts = {}) {
-      const limit = Math.max(1, Math.min(1000, Math.trunc(opts.limit ?? 1000)));
-      let path = `/api/list?schema=${encodeURIComponent(schemaHash)}&limit=${limit}`;
-      if (opts.cursor) path += `&cursor=${encodeURIComponent(opts.cursor)}`;
-      const res = await rawCallImpl("GET", path);
-      if (res.status !== 200) {
-        throw mapNodeError(res.status, res.json ?? res.body, "/api/list");
-      }
-      const root = res.json;
-      const list = root && typeof root === "object"
-        ? (root as Record<string, unknown>).list
-        : undefined;
-      if (!list || typeof list !== "object") {
-        throw new FkanbanError({
-          code: "invalid_list_response",
-          message: "LastDB /api/list response is missing its list envelope.",
-        });
-      }
-      const value = list as Record<string, unknown>;
-      const keys = Array.isArray(value.keys)
-        ? value.keys.flatMap((entry): RecordKey[] => {
-            if (!entry || typeof entry !== "object") return [];
-            const key = entry as Record<string, unknown>;
-            if (typeof key.hash !== "string" || key.hash.length === 0) return [];
-            return [{
-              hash: key.hash,
-              range: typeof key.range === "string" ? key.range : null,
-            }];
-          })
-        : [];
-      return {
-        schema: typeof value.schema === "string" ? value.schema : schemaHash,
-        keys,
-        has_more: value.has_more === true,
-        next_cursor: typeof value.next_cursor === "string" ? value.next_cursor : null,
-        truncated: value.truncated === true,
-      };
-    },
-
-    async queryAll({ schemaHash, fields, filter, rawKeyEvidence }) {
-      try {
-        if (rawKeyEvidence) {
-          // Only a bounded native known-key read may bypass SDK key fallback and dedup.
-          const keys = (filter as unknown as {HashRangeKeys?:unknown})?.HashRangeKeys;
-          if (!Array.isArray(keys) || !keys.length || keys.length > 256 || keys.some(k=>!Array.isArray(k) || k.length!==2 || typeof k[0]!=="string" || !k[0] || k[1]!=="")) {
-            throw new FkanbanError({code:"guarded_read_scope",message:"Raw key evidence requires at most256 exact canonical HashRangeKeys."});
-          }
-          const res = await rawCallImpl("POST","/api/query",{schema_name:schemaHash,fields,filter,limit:1000,offset:0},8388608);
-          if(res.status!==200)throw mapNodeError(res.status,res.json ?? res.body,"/api/query");
-          if(Buffer.byteLength(res.body)>8388608)throw new FkanbanError({code:"guarded_read_budget",message:"Raw key evidence exceeds8MiB."});
-          const body=res.json as Record<string,unknown> | null;
-          if(!body || body.ok!==true || !Array.isArray(body.results) || body.has_more!==false || (body.next_cursor!==undefined && body.next_cursor!==null)) {
-            throw new FkanbanError({code:"guarded_read_incomplete",message:"Raw key evidence is malformed or incomplete. Missing truth is unavailable."});
-          }
-          if ((body.returned_count!==undefined && body.returned_count!==body.results.length) ||
-            (body.total_count!==undefined && body.total_count!==null && body.total_count!==body.results.length)) {
-            throw new FkanbanError({code:"guarded_read_incomplete",message:"Raw known-key count metadata is inconsistent."});
-          }
-          if(body.results.length>keys.length)throw new FkanbanError({code:"guarded_read_budget",message:"Raw known-key response exceeds its requested keys."});
-          const results:QueryRow[]=[];
-          for(const raw of body.results) {
-            const row=raw as Record<string,unknown>; const key=row?.key as Record<string,unknown>;
-            if(!row || typeof row!=="object" || !key || typeof key!=="object" || typeof key.hash!=="string" || key.range!==null || !row.fields || typeof row.fields!=="object" || Array.isArray(row.fields)) {
-              throw new FkanbanError({code:"guarded_read_malformed",message:"Raw response must preserve a structured exact canonical key and fields."});
-            }
-            results.push({key:{hash:key.hash,range:null},fields:row.fields as Record<string,unknown>});
-          }
-          return {ok:true,results,returned_count:results.length};
+    async listRecordKeys(schemaHash, listOpts = {}) {
+      const wire = wireName(schemaHash);
+      const limit = Math.max(1, Math.min(1000, Math.trunc(listOpts.limit ?? 1000)));
+      const [result] = await sdkRead([{
+        schema: wire, keys_only: true, limit, ...(listOpts.cursor ? { cursor: listOpts.cursor } : {}),
+      }]);
+      if (!result) throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned an incomplete key page." });
+      const problem = readProblem(result);
+      if (problem) {
+        if (problem.code === "not_found" && !/schema/i.test(problem.message)) {
+          return { schema: wire, keys: [], has_more: false, next_cursor: null, truncated: false };
         }
-        return await queryAllPaged({ schemaHash, fields, filter });
+        throw mapNodeError(problem.code === "not_found" ? 404 : 400,
+          { error: { code: problem.code, message: problem.message } }, `/v1/read (${wire})`);
+      }
+      if (!("keys" in result)) {
+        throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned records for a keys-only read." });
+      }
+      const keys: RecordKey[] = result.keys.map((key, index) => {
+        if (typeof key.hash !== "string" || key.hash.length === 0) {
+          throw new FkanbanError({ code: "record_read_incomplete", message: `LastDB returned an invalid key at index ${index} for schema ${wire}.` });
+        }
+        return { hash: key.hash, range: typeof key.range === "string" && key.range.length > 0 ? key.range : null };
+      });
+      const next = textCursor(result.next_cursor);
+      return { schema: wire, keys, has_more: next !== null, next_cursor: next, truncated: false };
+    },
+    async queryAll(request) {
+      try {
+        return await queryRows(request);
       } catch (err) {
         // The ONE place every kanban read can be seen refused. A 400 here means
-        // the node understood us and rejected the query WE built — the only
-        // failure class in this file that is a bug on this side — and it is
+        // the node understood us and rejected the query WE built, the only
+        // failure class in this file that is a bug on this side. It is
         // recorded with the request shape before the error continues on
-        // untouched. Recording at the funnel rather than per call site is the
-        // whole point: the previous witness covered a single caller and missed
-        // the `board_cards` 400 the node was actually counting.
-        //
-        // `await` above is load-bearing. Returning the promise would settle it
-        // in the caller's frame, where this catch is not on the stack, and the
-        // recorder would see nothing while looking correct.
+        // untouched. `await` above is load-bearing: the catch must be on the stack.
         if (isMalformedQuery(err)) {
           recordNodeRejection({
             code: String((err as { code?: unknown }).code),
             message: err instanceof Error ? err.message : String(err),
-            schema: schemaHash,
-            fields: [...fields],
-            ...(filter !== undefined ? { filter } : {}),
+            schema: request.schemaHash,
+            fields: [...request.fields],
+            ...(request.filter !== undefined ? { filter: request.filter } : {}),
           });
         }
         throw err;
       }
     },
-    search: appSearch,
-    rawCall: rawCallImpl,
+    async readVia({ schemaHash, via, range, limit, cursor }) {
+      const wire = wireName(schemaHash);
+      const [result] = await sdkRead([{
+        schema: wire, via, range: viaRangeSpec(range),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(cursor ? { cursor } : {}),
+      }]);
+      if (!result) throw new FkanbanError({ code: "record_read_incomplete", message: "LastDB returned an incomplete read." });
+      return takeRecords(result, wire, []);
+    },
     nodeTransport() {
       const live = socketPath !== undefined && socketPath.length > 0 && existsSync(socketPath);
       return live ? { transport: "socket", socketPath } : { transport: "unavailable", socketPath };
     },
   };
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return a === b || (typeof a === "object" && a !== null && JSON.stringify(a) === JSON.stringify(b));
+}
+
+function coordinateId(row: { schemaHash: string; keyHash: string; rangeKey?: string | null }): string {
+  return JSON.stringify([wireName(row.schemaHash), row.keyHash, row.rangeKey ? row.rangeKey : null]);
+}
+
+/** A 409 from the node (a record changed since it was read), not a guard that failed here. */
+function isWriteConflict(err: FkanbanError): boolean {
+  const cause = err.cause as { reason?: unknown; node?: unknown } | undefined;
+  return cause?.node === true;
 }
 
 function recordDedupKey(row: QueryRow): string {
@@ -1422,80 +942,28 @@ function recordDedupKey(row: QueryRow): string {
   return `h:${key.hash ?? ""}|r:${key.range ?? ""}`;
 }
 
-function hashKey(keyHash: string): KeyValue {
-  return { hash: keyHash, range: null };
-}
 
-/** Hash or HashRange key for /api/mutation. */
-function recordKey(keyHash: string, rangeKey?: string | null): KeyValue {
-  if (rangeKey !== undefined && rangeKey !== null && rangeKey.length > 0) {
-    return { hash: keyHash, range: rangeKey };
-  }
-  return hashKey(keyHash);
-}
-
-function queryResponseFromSdk(result: SdkQueryResult): QueryResponse {
-  const allResults: QueryRow[] = [];
-  const seenKeys = new Set<string>();
-  for (const row of result.rows) {
-    const converted = queryRowFromSdk(row);
-    const k = recordDedupKey(converted);
-    if (seenKeys.has(k)) continue;
-    seenKeys.add(k);
-    allResults.push(converted);
-  }
-  return {
-    ok: true,
-    results: allResults,
-    returned_count: allResults.length,
-    total_count: result.page?.totalCount ?? result.rowCount ?? allResults.length,
-  };
-}
-
-function queryRowFromSdk(row: SdkQueryResult["rows"][number]): QueryRow {
-  return {
-    fields: row.fields,
-    key: row.keyValue ?? renderedKeyFallback(row.key),
-  };
-}
-
-function renderedKeyFallback(rendered: string): KeyValue {
-  return { hash: rendered.length > 0 ? rendered : null, range: null };
-}
-
-function appSearchHitsFromSdkSearch(result: SdkSearchResult): AppSearchHit[] {
-  return result.hits.map((hit) => ({
-    key_value: hit.keyValue ?? renderedKeyFallback(fieldString(hit.fields, "slug") ?? hit.key),
-    fields: hit.fields,
-    metadata: hit.metadata,
-    schema_name: hit.schemaName,
-    schema_display_name: hit.schemaDisplayName ?? "",
-    score: hit.score ?? 0,
-  }));
-}
-
-function fieldString(fields: RowFields, key: string): string | null {
-  const value = fields[key];
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function numField(obj: Record<string, unknown>, key: string): number {
-  const v = obj[key];
-  return typeof v === "number" ? v : 0;
-}
-
+// The app API answers `{ "error": { "code", "message" } }`. A plain node route answers
+// `{ "error": "<code>", "message": "..." }`. Read both.
 function bodyError(body: unknown): string | undefined {
   if (body && typeof body === "object" && "error" in body) {
     const e = (body as Record<string, unknown>).error;
     if (typeof e === "string") return e;
+    if (e && typeof e === "object" && typeof (e as Record<string, unknown>).code === "string") {
+      return (e as Record<string, string>).code;
+    }
   }
   return undefined;
 }
 
 function bodyMessage(body: unknown): string | undefined {
-  if (body && typeof body === "object" && "message" in body) {
-    const m = (body as Record<string, unknown>).message;
-    if (typeof m === "string") return m;
+  if (body && typeof body === "object") {
+    const o = body as Record<string, unknown>;
+    if (typeof o.message === "string") return o.message;
+    const e = o.error;
+    if (e && typeof e === "object" && typeof (e as Record<string, unknown>).message === "string") {
+      return (e as Record<string, string>).message;
+    }
   }
   return undefined;
 }
@@ -1591,83 +1059,26 @@ export function isLoopbackNodeUrl(url: string): boolean {
 // The result of one `pingNode` liveness probe. `latency_ms` is wall time for
 // the single request, measured even on failure so a slow-then-failing node is
 // distinguishable from a fast connection refusal.
-//
-// There is deliberately no `node_version` here. This type used to carry one,
-// read from `body.version` on the success path — a field no LastDB node has
-// ever sent. The status contract is `{ok, user_hash, status:{…}}`; `version`
-// is absent at the top level AND under `status` (verified against the live
-// primary 2026-08-01 and against the node source, where the only `"version"`
-// keys are app-publish manifests). So the field was always `undefined`, the
-// ` (node X)` suffix never once printed, and the MCP tool advertised an output
-// field that could not populate. Reporting a capability you do not have is
-// worse than not having it: it reads as "this node is too old to say", not as
-// "nobody asks".
 export type PingReport = {
   ok: boolean;
   latency_ms: number;
   socket_path?: string;
   error?: string;
   /**
-   * True when the probe hit its own deadline instead of an answer.
-   *
-   * A deadline is NOT unreachability, and conflating the two is what this field
-   * exists to stop. `/api/status` is the most expensive request the node
-   * serves: it recomputes `status_data_dir`, a synchronous recursive walk of
-   * the whole store, per request with no cache. Measured on the live primary
-   * 2026-08-31 (`lastdb ops`, one hour of process life), across the four
-   * clients that call it:
-   *
-   * | client                | calls | avg   | max     |
-   * |---|---|---|---|
-   * | `lastdb`              | 109   | 10.7s | 1m21s   |
-   * | `peer:curl`           | 138   | 6.1s  | 1m31s   |
-   * | `lastdb-memory-guard` | 56    | 8.4s  | 1m23s   |
-   *
-   * Hundreds of status calls and tens of minutes of node service time, against
-   * ordinary keyed reads at a few milliseconds. The cost scales with the store (it was 332ms in
-   * the 2026-08-05 measurement, when the store was 7.32 GiB; it is 24.45 GiB
-   * now), so a HEALTHY node routinely takes longer than a caller's deadline.
-   *
-   * Without this flag the fleet read every such deadline as "node unreachable"
-   * and aborted whole passes: `last-stack-fkanban-watch` 2026-08-31T07:04Z
-   * burned 90s of a 126s run on one ping and skipped its entire board sweep,
-   * 27 minutes after a node restart, while ordinary reads on that same node
-   * were answering in single-digit milliseconds.
+   * True when the probe hit its own deadline instead of an answer. A deadline is
+   * NOT unreachability: a busy node answers late. Callers retry or wait; they do
+   * not restart anything.
    */
   timed_out?: boolean;
 };
 
-// One unauthenticated GET /api/status — a liveness probe, not a data-plane
-// call. Deliberately bypasses `newNodeClient`: no owner-session attestation,
-// no schema resolution, no board read, so the probe costs the node exactly one
-// status request. This exists so "is the node up" checks stop being board
-// scans (`kanban list`), which request-ops telemetry showed as a meaningful
-// slice of fleet kanban load. Errors are returned in the report, never thrown:
-// a ping's job is to answer "up or not", not to crash the caller.
-//
-// ## Do not "fix" this by moving to GET /health
-//
-// This is the tempting one-line optimization and it is wrong, so it is written
-// down here rather than rediscovered. Measured on the live primary 2026-08-01,
-// median of 10 each over the socket:
-//
-// | endpoint      | body    | median |
-// |---|---|---|
-// | `/health`     | 15 B    | 183ms  |
-// | `/api/status` | 176 KB  | 515ms  |
-//
-// 2.8x faster and four orders of magnitude smaller — and useless as a liveness
-// check. In the node's own router `/health` is `ControlRoute::Health`,
-// documented there as "answerable **without node state**" and answered by a
-// static `health_response()`. It proves one UDS worker can format a constant.
-// It cannot observe storage, so it would answer `{"status":"ok"}` through
-// exactly the wedges a health check exists to catch — and `kanban ping` is what
-// CLAUDE.md tells the whole fleet to use instead of `doctor`/`list`.
-//
-// `/api/status` costs more BECAUSE it touches node state; that cost is the
-// signal, not waste. This is the same class as the six prior "a check that can
-// never read failure" findings in this repo, and swapping endpoints would have
-// introduced one at the exact spot the fleet trusts most.
+// One keys-only read of at most one Board key over the app socket. It is a
+// liveness probe, not a board read: it costs the node one keyed request and
+// touches no card. The app socket serves only the app API, so there is no status
+// route to ask. Any HTTP 200 answer means the node served the request; a refusal
+// that names the app (no grant, no schema) is reported with its reason so the
+// caller can tell "node up, app not installed" from "node down".
+// Errors are returned in the report, never thrown.
 export async function pingNode(opts: {
   nodeUrl: string;
   socketPath?: string;
@@ -1679,77 +1090,31 @@ export async function pingNode(opts: {
   const started = performance.now();
   const latency = () => Math.round(performance.now() - started);
   try {
+    const app = process.env.LASTDB_APP;
     const { res, readBody } = await verboseFetch({
       baseUrl: stripTrailingSlash(opts.nodeUrl),
-      path: "/api/status",
-      method: "GET",
-      body: undefined,
+      path: "/v1/read",
+      method: "POST",
+      body: { reads: [{ schema: wireSchemaName("Board"), keys_only: true, limit: 1 }] },
       verbose,
       service: "node",
-      // Best-effort ops label only (matches nodeHeaders): keeps ping traffic
-      // attributable in Mini request telemetry without a user hash or session.
-      headers: { "X-LastDB-Client": "kanban" },
+      headers: { "X-LastDB-Client": DEFAULT_OPS_LABEL, ...(app ? { "X-LastDB-App": app } : {}) },
       timeoutMs: opts.timeoutMs,
       socketPath,
     });
-    // The body is still READ on both paths, and that is not optional: `readBody`
-    // is what drains the response, clears the request deadline timer and marks
-    // the request done. Skipping it on success would leak a live timeout per
-    // ping. What is skipped is PARSING it.
-    //
-    // Worth knowing what this body is before "optimizing" it further: measured
-    // on the live primary 2026-08-01, `/api/status` is ~176 KB of which 176,383
-    // bytes — 98.3% — is `status.request_ops`, the node's request-telemetry
-    // ring (what `lastdb ops` prints). A liveness probe downloads the entire
-    // telemetry ring, every time. That is the node's response shape, not
-    // something this client can ask it to trim (`?counts=false` and
-    // `?brief=true` are both accepted and both ignored — the router drops the
-    // query string before the handler). Filed node-side; from here the only
-    // honest saving is to not JSON.parse 176 KB to look for nothing.
-    //
-    // ## The 176 KB is a SIZE problem, not the node's COST problem
-    //
-    // Written down because the paragraph above reads like an explanation of why
-    // a ping is slow, and it is not — a reader optimizing from it would go
-    // after the wrong phase. Re-measured 2026-08-05 as an `lastdb ops` phase
-    // delta across exactly 5 `kanban ping`s on the live primary:
-    //
-    // | phase | per ping | share of node time |
-    // |---|---|---|
-    // | `status_data_dir`     | **331.6ms** | 99.9% |
-    // | `status_request_ops`  | 0.19ms      | 0.06% |
-    // | everything else       | ~0.15ms     | — |
-    //
-    // Serializing the whole telemetry ring costs the node 0.19ms. What costs
-    // 332ms is `status_data_dir` — a synchronous recursive `std::fs` walk of
-    // the entire store (132,705 entries / 7.32 GiB on the primary), recomputed
-    // per request with no cache and no `spawn_blocking`. It scales with the
-    // user's data, which is why the observed max is tens of seconds.
-    //
-    // So: trimming the body would not measurably speed up a ping, and the
-    // node-side fix worth asking for is caching that gauge, not paginating the
-    // ring. Ground truth, with the offending call site:
-    // brain `lastdb-status-data-dir-walk-is-the-most-expensive-op-on-the-node`
-    // (still unfixed as of 2026-08-05). The endpoint choice above is unchanged
-    // and still correct — `/health` cannot observe storage.
+    // The body is still READ on both paths: `readBody` drains the response and
+    // clears the request deadline timer.
     const text = await readBody({ asText: true });
     if (!res.ok) {
-      // The failure path DOES parse: a node that answers non-2xx puts the
-      // reason in the body, and that reason is the entire value of the report.
       return {
         ok: false,
         latency_ms: latency(),
         socket_path: socketPath,
-        error: bodyError(parseJsonSafe(text)) ?? `node answered HTTP ${res.status}`,
+        error: bodyMessage(parseJsonSafe(text)) ?? bodyError(parseJsonSafe(text)) ?? `node answered HTTP ${res.status}`,
       };
     }
     return { ok: true, latency_ms: latency(), socket_path: socketPath };
   } catch (err) {
-    // A deadline and a dead node are different answers and must not print the
-    // same. `ok` stays false either way — a probe that did not complete has not
-    // observed storage, and callers that need a positive liveness answer still
-    // do not have one — but `timed_out` tells them WHICH failure they have, so
-    // a slow node can be retried or waited on instead of being reported down.
     return {
       ok: false,
       latency_ms: latency(),
@@ -1771,13 +1136,8 @@ export async function verboseFetch(opts: {
   headers: Record<string, string>;
   timeoutMs?: number;
   maxResponseBytes?: number;
-  // The node's Unix-domain owner socket (`<home>/data/folddb.sock`), which
-  // carries every node route. When set AND the service is `node` AND the socket
-  // file exists, the request goes over UDS (socket-first); a loopback node is
-  // socket-only, and only a remote node keeps a single automatic fallback to
-  // TCP `baseUrl` if the socket connect fails. NEVER
-  // consulted for `service: schema` — the schema service is the remote HTTPS
-  // Lambda, which has no local socket.
+  // The app socket the launcher passed in LASTDB_SOCKET_PATH. A loopback node is
+  // socket-only: the request goes over the socket and never over TCP.
   socketPath?: string;
 }): Promise<BoundedResponse> {
   const tcpUrl = `${opts.baseUrl}${opts.path}`;
@@ -2007,31 +1367,18 @@ function connectionError(
   // A remote or non-socket target reports the base URL.
   const where = socketPath ? `over its Unix socket ${socketPath}` : `at ${baseUrl}`;
   const route = method && path ? ` during ${method} ${path}` : "";
-  const routeKind = path === "/api/mutation" ? "write" : path === "/api/query" ? "read" : "request";
+  const routeKind = path === "/v1/write" ? "write" : path === "/v1/read" ? "read" : "request";
   return new FkanbanError({
     code: "service_unreachable",
     message: `${which} ${routeKind} route not reachable ${where}${route} — run \`kanban doctor\` for a diagnosis.`,
     hint:
       service === "node"
-        ? "Is a folddb node running? The local node is reached only over its Unix socket (the legacy loopback TCP port is retired), so an absent or unresponsive socket means it isn't up. Start one with `brew services start folddb` (Homebrew install) or `cd fold/fold_db_node && ./run.sh --local --dev` (from the fold monorepo), then re-run `kanban init`."
+        ? "The app socket is not reachable. Start kanban through its launcher link (`~/.local/bin/kanban`, made by `lastdb app install kanban`), " +
+          "which sets LASTDB_SOCKET_PATH. A node that is busy answers late; it is not down. Read `lastdb status` before you act. " +
+          "Do not restart the node."
         : "Check the schema-service URL in ~/.kanban/config.json.",
     cause,
   });
-}
-
-// Paths the version gate never waits on: the handshake itself and the
-// liveness probe, so describing an old node (`kanban doctor`) still works.
-function isVersionGateExempt(path: string): boolean {
-  const bare = path.split("?")[0] ?? path;
-  return bare === "/api/version" || bare === "/health" || bare === "/api/health";
-}
-
-// Resolve the version gate: the SDK's NodeTooOldError propagates to the
-// caller (it is the one line that names the fix), so this only narrows the
-// resolved type. An async function, not a promise chain, so a
-// floating-promise guard sees the rejection path.
-async function gateOnNodeApiVersion(sdk: LastDbClient): Promise<void> {
-  await sdk.requireApiVersion(MIN_LASTDB_API_VERSION, KANBAN_APP_LABEL);
 }
 
 function mapSdkDataError(
@@ -2042,58 +1389,25 @@ function mapSdkDataError(
   socketPath?: string,
 ): FkanbanError {
   if (err instanceof FkanbanError) return err;
-  if (err instanceof CapabilityDeniedError) {
-    const body: Record<string, unknown> = { status: 403, reason: err.reason };
-    if (err.detail.capabilityId !== undefined) body.capability_id = err.detail.capabilityId;
-    if (err.detail.schema !== undefined) body.schema = err.detail.schema;
-    if (err.detail.timestampSkewSecs !== undefined) body.timestamp_skew_secs = err.detail.timestampSkewSecs;
-    return mapNodeError(403, body, path);
+  // The app API refuses a write whose condition no longer holds with 409 `conflict`: another
+  // writer changed the record after it was read. This is a contended write, not a failure.
+  // The write path reads and merges again; a caller that guards on a field sees `cas_conflict`.
+  if (err instanceof AppApiError) {
+    if (err.status === 409 && err.code === "conflict") {
+      return new FkanbanError({
+        code: "cas_conflict",
+        message: err.message,
+        cause: { node: true, reason: err.reason, index: err.index },
+      });
+    }
+    return mapNodeError(err.status, { error: { code: err.code, message: err.message } }, path);
+  }
+  // NB: NodeTooOldError subclasses RequestRejectedError, so it comes first.
+  if (err instanceof NodeTooOldError) {
+    return new FkanbanError({ code: "node_too_old", message: err.message, cause: err });
   }
   if (err instanceof PermissionDeniedError) {
     return mapNodeError(403, { kind: "permission_denied", error: err.reason }, path);
-  }
-  // A contended write, NOT a failure — and the ONLY reason fkanban's CAS retry
-  // loops exist. The SDK models a 409 `cas_conflict` as its own class,
-  // deliberately not a `RequestRejectedError`/`UnexpectedResponseError`, so an
-  // app can branch on it; because of that it never reaches `mapNodeError`'s
-  // 409 branch below, and without this arm it fell through to the generic
-  // `sdk_error` catch-all. Both consumers of `code === "cas_conflict"` were
-  // therefore unreachable on the SDK transport — every write goes through it:
-  //
-  //   - `patchBoardListIndex` retries a losing `all_boards` patch 4 times.
-  //     Dead, so the FIRST conflict threw. Measured on an isolated node
-  //     2026-08-03: a 4-way concurrent
-  //     `board create` burst lost 3 of 4 boards. A board missing from
-  //     `all_boards` makes every card on it invisible to `kanban list` while
-  //     `show <slug>` still works.
-  //   - `move`'s `--expect-column` guard turns a lost race into a
-  //     `ClaimConflictError` naming who holds the card. Dead, so two agents
-  //     racing for one card got an unmapped `sdk_error` instead.
-  //
-  // `cause` keeps the modeled fields on top of the verbatim body: `move` reads
-  // `cause.actual` to report the column that actually won. Typed fields are
-  // overlaid only when the SDK populated them, so a node that puts detail in
-  // the body and not the typed fields is not overwritten with nulls.
-  if (err instanceof CasConflictError) {
-    const body = typeof err.body === "object" && err.body !== null ? err.body : {};
-    const modeled: Record<string, unknown> = { ...body };
-    for (const [k, v] of Object.entries({
-      schema: err.schema,
-      field: err.field,
-      key: err.key,
-      expected: err.expected,
-      actual: err.actual,
-    })) {
-      if (v !== null && v !== undefined) modeled[k] = v;
-    }
-    return new FkanbanError({ code: "cas_conflict", message: err.message, cause: modeled });
-  }
-  // NB: NodeTooOldError subclasses RequestRejectedError — order matters. Its
-  // message is already the one line an operator needs (who needs what, what
-  // the node reports, the brew command); wrapping it as "HTTP 400" would bury
-  // the fact that the NODE is the side that moved.
-  if (err instanceof NodeTooOldError) {
-    return new FkanbanError({ code: "node_too_old", message: err.message, cause: err });
   }
   if (err instanceof RequestRejectedError) {
     return mapNodeError(400, err.body ?? { kind: err.kind, error: err.message }, path);
@@ -2140,14 +1454,26 @@ function mapNodeError(status: number, body: unknown, path: string): FkanbanError
         "re-run shortly, or raise FKANBAN_HTTP_TIMEOUT_MS.",
     });
   }
+  if (errCode === "permission_denied" || (status === 403 && msg?.includes("registered app"))) {
+    return new FkanbanError({
+      code: "app_not_registered",
+      message: `Node refused ${path}: ${msg ?? "the app has no grant for this schema"}.`,
+      hint:
+        "Kanban reaches LastDB only as an installed app. Run `lastdb app install kanban` (or " +
+        "`lastdb app upgrade kanban`), and start kanban through its `~/.local/bin/kanban` link so " +
+        "the launcher sets LASTDB_SOCKET_PATH and LASTDB_APP.",
+    });
+  }
+  if (status === 404 && /schema/i.test(msg ?? "")) {
+    return new FkanbanError({
+      code: "schema_not_installed",
+      message: `Node ${path}: ${msg}.`,
+      hint: "The installer places kanban's schemas from lastdb-app.json. Run `lastdb app install kanban`.",
+    });
+  }
   if (status === 400 && (errCode === "unknown_fields" || msg?.includes("unknown"))) {
-    // Surface the node's full, raw reason — the message already names which
-    // fields aren't writable and which ARE available, and `unknown_fields` /
-    // `available_fields` arrays may add detail the message omits. Without this
-    // the user only saw "Node /api/mutation returned HTTP 400." with no reason
-    // (fkanban #94). Do NOT advise `kanban init` here: when the pinned hash is
-    // a stale, narrower schema version (the #94 footgun), re-running init can
-    // RE-ADOPT it and keep writes broken. Point at doctor's write-probe instead.
+    // Surface the node's full, raw reason: the message already names which
+    // fields aren't writable and which ARE available.
     const unknown = bodyStringArray(body, "unknown_fields");
     const available = bodyStringArray(body, "available_fields");
     const detail =
@@ -2159,10 +1485,8 @@ function mapNodeError(status: number, body: unknown, path: string): FkanbanError
       code: "unknown_fields",
       message: `Node rejected ${path}: ${detail}.`,
       hint:
-        "The pinned card schema hash doesn't accept these fields — the node has a " +
-        "different (likely stale, narrower) schema version pinned in config. Run " +
-        "`kanban doctor` to write-probe the pinned hash; do NOT blindly `kanban init` " +
-        "(it can re-adopt the same broken hash).",
+        "The installed schema does not accept these fields. The installer places the schemas " +
+        "from lastdb-app.json; run `kanban doctor`, then `lastdb app upgrade kanban`.",
     });
   }
   return new FkanbanError({
@@ -2175,46 +1499,10 @@ function mapNodeError(status: number, body: unknown, path: string): FkanbanError
 }
 
 /**
- * A view of `node` whose single-record writes ask for a durable receipt.
- *
- * The node default is a queued ack: the write is acknowledged before the
- * local persistence barrier, so a daemon that stops without a clean drain can
- * lose it. That is acceptable for most board writes and not for a claim: the
- * claim is the pickup lease, and a lost claim lets a second worker take the
- * same card. Measured 2026-09-21T22:50Z: a claim acked, the worker opened a
- * PR, lastdbd entered supervised shutdown without a clean drain, and the card
- * came back in todo with no claim, branch or PR
- * (papercut-kanban-pickup-claim-lost-across-unclean-lastdbd-restart-20260922).
- *
- * Reads and every other method pass through unchanged. A daemon that predates
- * the `durability` field answers HTTP 400; the write is then retried once as a
- * queued write and the downgrade is said out loud, so an old node never turns
- * a claim into a failure.
+ * Kept for the claim paths that name it. Every write of the app API is on disk
+ * before the node answers, so a claim is durable without a flag and this
+ * returns the node unchanged.
  */
 export function withDurableWrites(node: NodeClient): NodeClient {
-  let voiced = false;
-  const durable = async (
-    write: (o: Parameters<NodeClient["updateRecord"]>[0]) => Promise<void>,
-    o: Parameters<NodeClient["updateRecord"]>[0],
-  ): Promise<void> => {
-    try {
-      await write({ ...o, durability: "durable" });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/\b400\b/.test(msg) || !/durab/i.test(msg)) throw err;
-      if (!voiced) {
-        voiced = true;
-        console.error("kanban: note: this node does not accept durable writes; the claim was written queued.");
-      }
-      await write({ ...o });
-    }
-  };
-  return new Proxy(node, {
-    get(target, prop, receiver) {
-      if (prop === "updateRecord") return (o: Parameters<NodeClient["updateRecord"]>[0]) => durable((x) => target.updateRecord(x), o);
-      if (prop === "createRecord") return (o: Parameters<NodeClient["createRecord"]>[0]) => durable((x) => target.createRecord(x), o);
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
+  return node;
 }

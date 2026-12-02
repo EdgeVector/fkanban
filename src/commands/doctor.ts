@@ -1,7 +1,5 @@
-// Read-only health checks for schema-owned records and named alternate keys.
-import { MIN_LASTDB_API_VERSION } from "../lastdb-version.ts";
-import { requireMultiKey, ownedSchemas } from "../multi-key.ts";
-import { canonicalSchema } from "../canonical-vocabulary.ts";
+// Read-only health checks for the app socket, the owned schemas, and the fields marked as alternate keys.
+import { ownedSchemas, requireMultiKey, viaName, wireSchemaName, type ViaField } from "../multi-key.ts";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pkg from "../../package.json" with { type: "json" };
@@ -10,7 +8,6 @@ import { resolveSocketPath, tryReadConfig } from "../config.ts";
 import { isOnDisk, resolveRunningBuild, shortBuild } from "../app_install.ts";
 import { readRecentRejections, rejectionsPath } from "../diagnostics.ts";
 import { mcpAddCommand, mcpEntrypointPath } from "../mcp/register.ts";
-import { OWNER_APP_ID, type SchemaDefinition } from "../schemas.ts";
 
 export type DoctorCheck = { name: string; status: "pass" | "fail" | "info"; detail?: string };
 export type DoctorOptions = {
@@ -20,24 +17,6 @@ export type DoctorOptions = {
   onCheck?: (check: DoctorCheck) => void;
 };
 export type DoctorReport = { ok: boolean; version: string; checks: DoctorCheck[]; lines: string[] };
-
-function stable(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(stable).join(",") + "]";
-  if (value && typeof value === "object") return "{" + Object.entries(value)
-    .filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, item]) => JSON.stringify(key) + ":" + stable(item)).join(",") + "}";
-  return JSON.stringify(value);
-}
-
-// Match the serialized defaults as well as every declared field and range part.
-function namedKeys(keys: SchemaDefinition["alternate_keys"] = {}) {
-  return Object.fromEntries(Object.entries(keys).map(([name, key]) => [name, {
-    hash_field: key.hash_field ?? "", hash_literal: key.hash_literal ?? null,
-    range_field: key.range_field ?? null, range_separator: key.range_separator ?? null,
-    range_parts: (key.range_parts ?? []).map(part => ({ field: part.field, format: part.format ?? "text" })),
-    missing: key.missing ?? "reject", omit_empty_hash: key.omit_empty_hash ?? false,
-  }]));
-}
 
 export async function runDoctorStructured(opts: Omit<DoctorOptions, "print" | "onCheck"> = {}): Promise<DoctorReport> {
   const lines: string[] = [];
@@ -68,43 +47,36 @@ export async function doctor(opts: DoctorOptions = {}): Promise<boolean> {
     check(false, "multi-key config", formatDoctorError(error));
     return false;
   }
-  const node = newNodeClient({ baseUrl: cfg.nodeUrl, schemaFieldAliases: cfg.schemaFieldAliases,
-    verbose: opts.verbose, socketPath: resolveSocketPath(cfg),
-    opsLabel: DOCTOR_OPS_LABEL, skipApiVersionGate: true });
+  let socketPath: string;
+  try { socketPath = resolveSocketPath(cfg); } catch (error) {
+    check(false, "app socket", formatDoctorError(error));
+    return false;
+  }
+  const node = newNodeClient({ baseUrl: cfg.nodeUrl, verbose: opts.verbose, socketPath, opsLabel: DOCTOR_OPS_LABEL });
   const transport = node.nodeTransport();
   info("node transport", transport.transport === "socket" ? transport.socketPath : "socket unavailable");
+  check(Boolean(process.env.LASTDB_APP), "launcher app id", process.env.LASTDB_APP
+    ? undefined : "LASTDB_APP is not set; start kanban through its launcher link");
   const schemas = ownedSchemas();
   const tasks = [
-    { name: "node reachable + provisioned", run: async () => {
-      const identity = await node.autoIdentity();
-      if (!identity.provisioned) throw new Error(identity.reason);
-    } },
-    { name: "node api_version", run: async () => {
-      if (!node.nodeVersion) throw new Error("The node client has no version route");
-      const version = await node.nodeVersion();
-      if (version.apiVersion < MIN_LASTDB_API_VERSION) throw new Error(`API ${version.apiVersion}; required ${MIN_LASTDB_API_VERSION}`);
-    } },
     ...schemas.map(entry => ({ name: `${entry.key} owned schema`, run: async () => {
       const name = cfg.schemaHashes[entry.key];
-      if (!name) throw new Error(`No configured ${entry.key} schema`);
-      const expected = cfg.schemaFieldAliases?.[name] ? canonicalSchema(entry.schema) : entry.schema;
-      const reply = await node.rawCall("GET", `/api/schema/${encodeURIComponent(name)}`);
-      const root = reply.json as { data?: unknown };
-      const value = (root?.data ?? root) as { schema?: unknown };
-      const installed = (value?.schema ?? value) as SchemaDefinition | undefined;
-      if (reply.status !== 200 || !installed || installed.owner_app_id !== OWNER_APP_ID
-        || installed.descriptive_name !== expected.descriptive_name || installed.schema_type !== expected.schema_type
-        || stable([installed.key?.hash_field, installed.key?.range_field ?? null]) !== stable([expected.key.hash_field, expected.key.range_field ?? null])
-        || !Array.isArray(installed.fields) || stable([...installed.fields].sort()) !== stable([...expected.fields].sort())
-        || stable(namedKeys(installed.alternate_keys)) !== stable(namedKeys(expected.alternate_keys))) {
-        throw new Error("The installed schema differs from the app's owned fields or named key layout");
-      }
+      if (name !== wireSchemaName(entry.schema.name)) throw new Error(`The config pins ${name ?? "nothing"}; expected ${wireSchemaName(entry.schema.name)}. Run \`kanban init\``);
+      // One keys-only read proves the grant and the installed schema.
+      await node.listRecordKeys!(name, { limit: 1 });
     } })),
+    ...schemas.flatMap(entry => Object.keys(entry.schema.field_keys ?? {}).map(field => ({
+      name: `${entry.key}.${field} marked key`, run: async () => {
+        const name = cfg.schemaHashes[entry.key];
+        if (!name) throw new Error(`No configured ${entry.key} schema`);
+        // A read through the marked field proves the mark is installed and the key is not still filling.
+        await node.readVia!({ schemaHash: name, via: viaName(name, field as ViaField), range: { hash: "-" }, limit: 1 });
+      } }))),
   ];
   const results = await Promise.allSettled(tasks.map(task => task.run()));
   results.forEach((result, index) => check(result.status === "fulfilled", tasks[index]!.name,
     result.status === "rejected" ? formatDoctorError(result.reason) : undefined));
-  info("record membership", "LastDB maintains the named keys in each primary mutation.");
+  info("record membership", "LastDB computes the entries of each marked field in the transaction of the write.");
   reportMcpEntrypoint(print, opts.onCheck);
   reportRecentRejections(print, opts.onCheck);
   return ok;

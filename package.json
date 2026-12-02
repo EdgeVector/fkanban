@@ -1,6 +1,6 @@
 {
   "name": "kanban",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "kanban — a kanban board over fold_db. Cards move through columns; everything persists in folddb.",
   "private": true,
   "license": "MIT",
@@ -16,7 +16,8 @@
     "fkanban": "bun src/cli.ts",
     "install-cli": "bash bin/install.sh",
     "check:schema-sync-boundary": "bun scripts/check-schema-sync-boundary.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check:manifest": "bun scripts/write-app-manifest.ts --check"
   },
   "devDependencies": {
     "@types/bun": "latest",
@@ -26,8 +27,5 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@sentry/node": "^10.65.0",
     "zod": "^4.4.3"
-  },
-  "lastdb": {
-    "minApiVersion": 0
   }
 }
