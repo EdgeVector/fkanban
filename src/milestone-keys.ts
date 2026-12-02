@@ -1,4 +1,4 @@
-// The Milestone schema owns its values and its named board key.
+// The Milestone schema owns its values. Its `board` field is marked as an alternate key.
 import { FkanbanError, type NodeClient } from "./client.ts";
 import { schemaHashFor, type Config } from "./config.ts";
 import { keyRows, requireMultiKey } from "./multi-key.ts";
@@ -8,10 +8,10 @@ import { rowToMilestone, type Milestone } from "./record.ts";
 
 export async function listMilestonesByBoardKey(node: NodeClient, cfg: Config, board: string): Promise<Milestone[]> {
   requireMultiKey(cfg);
-  const rows = await keyRows(node, schemaHashFor("milestone", cfg), "by_board", { HashKey: board }, fieldsFor("milestone"), 16);
+  const rows = await keyRows(node, schemaHashFor("milestone", cfg), { via: "board", hash: board }, fieldsFor("milestone"), 16);
   return rows.map(row => {
     const milestone = rowToMilestone(row);
-    if (milestone.slug !== row.key.hash || milestone.board !== board || row.matched_key.hash !== board) {
+    if (milestone.slug !== row.key.hash || milestone.board !== board) {
       throw new FkanbanError({ code: "milestone_key_mismatch", message: "The board key returned a milestone outside that board." });
     }
     return milestone;

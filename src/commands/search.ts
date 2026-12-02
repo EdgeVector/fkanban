@@ -99,7 +99,7 @@ async function nativeIndexCandidateSlugs(
   // not: LastSeek is a regenerable mmap index, not the live write path, and
   // a unique token like `kdogtok…` is absent from it for minutes after
   // `add`. If LastSeek returns ANY other Card hit, the old code returned
-  // those slugs and never asked the socket `/api/app/search` — so a newly
+  // those slugs and never asked the node search — so a newly
   // created card was unreachable in the exact degraded path the fallback
   // exists to serve. Skipping the plane here stops a stale semantic set
   // from pretending to be recall.

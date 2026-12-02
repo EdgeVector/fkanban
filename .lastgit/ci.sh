@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Merge gate for fkanban (GitHub `ci-required`, job `gate`; also runnable locally).
 # The tests were deleted (Tom, 2026-10-09): this gate runs shell syntax, the
-# schema-sync boundary, typecheck, and a bundle compile of the CLI and MCP
+# app boundary, the manifest check, typecheck, and a bundle compile of the CLI and MCP
 # entrypoints.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,6 +23,9 @@ bun install --frozen-lockfile
 
 echo "== schema-sync architecture boundary =="
 bun run check:schema-sync-boundary
+
+echo "== manifest (schemas, marked fields, access) =="
+bun run check:manifest
 
 echo "== typecheck =="
 bun run typecheck

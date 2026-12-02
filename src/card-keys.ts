@@ -1,5 +1,6 @@
-// Named Card keys return the source record's values. They hold no separate payload copy.
-import { FkanbanError, type NodeClient, type QueryFilter } from "./client.ts";
+// A Card read through a marked field (`board` or `milestone`) returns the source record's values.
+// LastDB computes the entries from the record. They hold no separate payload copy.
+import { FkanbanError, type NodeClient } from "./client.ts";
 import { schemaHashFor, type Config } from "./config.ts";
 import { keyRows, primaryProjection, requireMultiKey } from "./multi-key.ts";
 import { mapWithConcurrency, PARTITION_READ_CONCURRENCY } from "./concurrency.ts";
@@ -20,11 +21,11 @@ export async function listCardsByMilestoneKey(
 ): Promise<Card[]> {
   requireMultiKey(cfg);
   if (!milestone.trim()) return [];
-  const rows = await keyRows(node, schemaHashFor("card", cfg), "by_milestone", { HashKey: milestone },
+  const rows = await keyRows(node, schemaHashFor("card", cfg), { via: "milestone", hash: milestone },
     cardKeyProjection([...fields, "milestone"]));
   return rows.map(row => {
     const card = rowToCard(row);
-    if (card.slug !== row.key.hash || card.milestone !== milestone || row.matched_key.hash !== milestone) {
+    if (card.slug !== row.key.hash || card.milestone !== milestone) {
       throw new FkanbanError({ code: "card_key_mismatch", message: "The milestone key returned a record outside its requested membership." });
     }
     card[BODY_OMITTED] = true;
@@ -34,20 +35,23 @@ export async function listCardsByMilestoneKey(
 
 export async function listCardsByBoardKey(
   node: NodeClient, cfg: Config, board: string,
-  opts?: { column?: string; excludeColumn?: string; fields?: readonly string[] },
+  opts?: { column?: string; excludeColumn?: string; columns?: readonly string[]; fields?: readonly string[] },
 ): Promise<Card[]> {
   requireMultiKey(cfg);
-  const filters = opts?.column
-    ? [{ HashRangePrefix: { hash: board, prefix: opts.column + "#" } }]
-    : opts?.excludeColumn
-      ? [{ HashRangeRange: { hash: board, start: "", end: opts.excludeColumn + "#" } },
-        { HashRangeRange: { hash: board, start: opts.excludeColumn + "$", end: "￿" } }]
-      : [{ HashKey: board }];
-  const pages = await Promise.all(filters.map(filter => keyRows(node, schemaHashFor("card", cfg), "by_board",
-    filter as unknown as QueryFilter, cardKeyProjection(opts?.fields ?? CARD_KEY_LIST_FIELDS))));
-  return pages.flat().map(row => {
+  const fields = cardKeyProjection(opts?.fields ?? CARD_KEY_LIST_FIELDS);
+  const schema = schemaHashFor("card", cfg);
+  // A whole-part prefix names the column, the first `order_by` part. Excluding a column
+  // reads each other column of the board: the columns are a fixed list.
+  const prefixes: Array<Array<string> | undefined> = opts?.column
+    ? [[opts.column]]
+    : opts?.excludeColumn && opts.columns?.length
+      ? opts.columns.filter(column => column !== opts.excludeColumn).map(column => [column])
+      : [undefined];
+  const pages = await Promise.all(prefixes.map(prefix => keyRows(node, schema,
+    { via: "board", hash: board, ...(prefix ? { prefix } : {}) }, fields)));
+  return pages.flat().filter(row => !(opts?.excludeColumn && !opts.columns?.length && row.fields.column === opts.excludeColumn)).map(row => {
     const card = rowToCard(row);
-    if (card.slug !== row.key.hash || card.board !== board || row.matched_key.hash !== board
+    if (card.slug !== row.key.hash || card.board !== board
       || (opts?.column && card.column !== opts.column) || (opts?.excludeColumn && card.column === opts.excludeColumn)) {
       throw new FkanbanError({ code: "card_key_mismatch", message: "The board key returned a record outside its requested scope." });
     }
@@ -65,7 +69,7 @@ export async function listCardsByBoardKeys(
     fields: opts?.fields,
     ...(opts?.column ? { column: opts.column } : {}),
     ...(opts?.skipTerminalColumn && board.columns?.length
-      ? { excludeColumn: board.columns[board.columns.length - 1] } : {}),
+      ? { excludeColumn: board.columns[board.columns.length - 1], columns: board.columns } : {}),
   }), PARTITION_READ_CONCURRENCY);
   const bySlug = new Map<string, Card>();
   for (const card of parts.flat()) {

@@ -21,7 +21,7 @@ A same-column retry retains the current position unless the caller supplies a po
 
 The client sends one durable batch for the primary Card record.
 The request compares the assignee at atomic publication.
-LastDB changes the named alternate addresses in the same native request.
+LastDB computes the entries of the marked fields in the same write.
 Recovery omits the body, so a concurrent execution marker survives.
 A guarded move returns `membership_cleanup: "native"`.
 

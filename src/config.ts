@@ -1,9 +1,7 @@
 import { writeConfigFile } from "./config-file.ts";
-import { parseFieldAliases, type FieldAliasProfiles } from "./field-alias-transport.ts";
 // Persistent CLI config — `~/.kanban/config.json` by default, with
-// `~/.fkanban/config.json` as the compatibility fallback. Holds the canonical
-// schema hashes (NOT the descriptive names) plus the node + schema-service URLs
-// and the node user hash.
+// `~/.fkanban/config.json` as the compatibility fallback. Holds the exact schema
+// names (`kanban/Card`, ...) that the installer placed from lastdb-app.json.
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,18 +15,13 @@ const LEGACY_CONFIG_ENV = "FKANBAN_CONFIG";
 
 export type Config = {
   storageModel?: "multi-key-v1";
-  schemaFieldAliases?: FieldAliasProfiles;
   configVersion: number;
+  // A label for error text. Requests go over the app socket, never over TCP.
   nodeUrl: string;
-  schemaServiceUrl: string;
-  userHash: string;
-  // canonical schema hash per record type: { card, board }
+  // The exact schema name per record type: { card: "kanban/Card", ... }
   schemaHashes: Record<string, string>;
-  /** Definition identities are separate from literal runtime addresses. */
-  schemaIdentities?: Record<string,string>;
-  // Optional override for the node's Unix-domain control socket, used for
-  // owner-session attestation against an app-isolation node. When absent the
-  // path is derived from LASTDB_HOME, else ~/.lastdb (see `resolveSocketPath`).
+  // An explicit app socket, for a developer who runs kanban without the launcher.
+  // LASTDB_SOCKET_PATH (set by the launcher) wins over it.
   nodeSocketPath?: string;
   // The source config path is not serialized.
   configPath?: string;
@@ -39,21 +32,25 @@ export type Config = {
   enforceLivePrMilestone?: boolean;
 };
 
-const SOCKET_FILE_NAME = "folddb.sock";
+export class SocketUnresolvedError extends Error {
+  constructor() {
+    super(
+      "No LastDB app socket. Start kanban through its launcher link (`~/.local/bin/kanban`, made by " +
+        "`lastdb app install kanban`): the launcher sets LASTDB_SOCKET_PATH and LASTDB_APP. " +
+        "A developer can set both by hand, or pass --node-socket-path to `kanban init`.",
+    );
+    this.name = "SocketUnresolvedError";
+  }
+}
 
-// The node's app-isolation control socket lives under its data dir — for a
-// socket-only local node this IS the transport, not a fallback. The node home
-// is LASTDB_HOME when it is set, else ~/.lastdb (the node's own rule); an
-// ephemeral dev node sets LASTDB_HOME to a temp dir. `FOLDDB_SOCKET_PATH`
-// overrides everything; then the LASTDB_HOME override; then the config field;
-// then ~/.lastdb.
+// The socket kanban talks to. The launcher passes the app socket in
+// LASTDB_SOCKET_PATH. An explicit config path is the only other source. Kanban
+// builds no socket path of its own; the node's home layout is the node's business.
 export function resolveSocketPath(cfg?: { nodeSocketPath?: string }): string {
-  const envOverride = process.env.FOLDDB_SOCKET_PATH;
-  if (envOverride && envOverride.length > 0) return envOverride;
-  const homeOverride = process.env.LASTDB_HOME;
-  if (homeOverride && homeOverride.length > 0) return join(homeOverride, "data", SOCKET_FILE_NAME);
+  const launcher = process.env.LASTDB_SOCKET_PATH;
+  if (launcher && launcher.length > 0) return launcher;
   if (cfg?.nodeSocketPath && cfg.nodeSocketPath.length > 0) return cfg.nodeSocketPath;
-  return join(homedir(), ".lastdb", "data", SOCKET_FILE_NAME);
+  throw new SocketUnresolvedError();
 }
 
 export function defaultConfigPath(): string {
@@ -150,13 +147,7 @@ function assertConfigShape(path: string, raw: unknown): Config {
     throw new ConfigInvalidError(path, `unsupported configVersion "${String(r.configVersion)}" (expected ${CONFIG_VERSION})`);
   }
 
-  for (const key of ["nodeUrl", "userHash"] as const) {
-    if (typeof r[key] !== "string" || (r[key] as string).length === 0) {
-      throw new ConfigInvalidError(path, `field "${key}" not a non-empty string`);
-    }
-  }
-
-  const schemaServiceUrl = typeof r.schemaServiceUrl === "string" ? r.schemaServiceUrl : "";
+  const nodeUrl = typeof r.nodeUrl === "string" && r.nodeUrl.length > 0 ? r.nodeUrl : "http://127.0.0.1";
 
   const rawHashes = r.schemaHashes;
   if (typeof rawHashes !== "object" || rawHashes === null || Array.isArray(rawHashes)) {
@@ -167,6 +158,10 @@ function assertConfigShape(path: string, raw: unknown): Config {
     if (typeof v !== "string" || v.length === 0) {
       throw new ConfigInvalidError(path, `schemaHashes["${k}"] is not a non-empty string`);
     }
+    // A saved hash pin cannot name a schema on the app API.
+    if (/^[a-f0-9]{64}$/.test(v)) {
+      throw new ConfigInvalidError(path, `schemaHashes["${k}"] is a hash; the app API needs the exact schema name (kanban/<Name>)`);
+    }
     schemaHashes[k] = v;
   }
 
@@ -174,27 +169,15 @@ function assertConfigShape(path: string, raw: unknown): Config {
     typeof r.nodeSocketPath === "string" && r.nodeSocketPath.length > 0
       ? (r.nodeSocketPath as string)
       : undefined;
-  const rawIdentities=r.schemaIdentities;
-  if(rawIdentities!==undefined&&(!rawIdentities||typeof rawIdentities!=="object"||Array.isArray(rawIdentities)
-    ||Object.values(rawIdentities).some((value)=>typeof value!=="string"||!/^[a-f0-9]{64}$/.test(value))))throw new ConfigInvalidError(path,"schemaIdentities must contain exact definition identities");
 
   // The loaded config enables the milestone rule unless the operator sets false.
   const enforceLivePrMilestone = r.enforceLivePrMilestone === false ? false : true;
 
-  // Validated STRICTLY rather than coerced. This field's whole job is to
-  // suppress a red, so a malformed entry that silently parsed to "no
-  // acknowledgement" would be indistinguishable from an absent one — and a
-  // malformed entry that silently parsed to a WILDCARD would waive a real
-  // mismatch. A typo here is an error at read time, where it is visible.
   return {
     ...(r.storageModel === "multi-key-v1" ? { storageModel: "multi-key-v1" as const } : {}),
-    schemaFieldAliases:parseFieldAliases(r.schemaFieldAliases),
     configVersion: typeof r.configVersion === "number" ? r.configVersion : CONFIG_VERSION,
-    nodeUrl: r.nodeUrl as string,
-    schemaServiceUrl,
-    userHash: r.userHash as string,
+    nodeUrl,
     schemaHashes,
-    schemaIdentities:rawIdentities as Record<string,string>|undefined,
     enforceLivePrMilestone,
     ...(nodeSocketPath !== undefined ? { nodeSocketPath } : {}),
   };

@@ -1,36 +1,52 @@
-# Kanban multi-key schemas
+# Kanban schemas and fields marked as alternate keys
 
 Each schema owns its record values. Canonical fields reuse only their definitions.
-Named keys belong to the source record schema. A mutation updates the record and its keys in one native request.
+A field marked as an alternate key gives a read by that field. LastDB computes the entries from
+the record in the transaction of each write, ordered by each field's type, with ties in
+primary-key order. Kanban names no key and sends no key value. A read names the field in `via`.
 
-Card uses board and milestone keys. Each range contains the column, the padded position, and the slug.
-An all-cards key supplies the slugs for complete body reads. The app reads those records in bounded batches.
-Milestone uses a board key. Board uses an all-boards key.
-The normal path no longer writes membership records or cached list heads.
-The column view derives its display window from the current named-key records.
-Milestone reconcile and detail read the named milestone key. They do not repair separate copies.
-The CLI and MCP return the same child status, ready frontier, and proof verdict.
-Read failures stop the command. An incomplete read cannot report an empty milestone.
-Doctor checks the schema owner, primary key, fields, and complete named key layout.
-Ordinary CLI and MCP requests require a config with the multi-key storage model. `kanban init` writes that config.
-Board create writes one Board record. Board removal reads the named board key and removes Card records in bounded batches.
-The default-board and external-dependency guards remain. A remaining Card record prevents removal of the Board record.
-Card body reads collect primary keys first. Each batch contains at most 16 bodies.
-Already loaded bodies stay unchanged. The write-probe slug does not enter the result.
-Milestone body pages contain at most 16 records. The page size does not reduce the overall record limit.
-The normal request path no longer uses the old membership schemas, payload copies, list rollups, or repair queues.
-Fresh setup declares Card, Board, Milestone, and flow-event records only.
+| Schema | Marked field | Ordered by | Read |
+|---|---|---|---|
+| Card | `board` | `column`, `position` | a board's cards; one column is a whole-part prefix `[column]` |
+| Card | `milestone` | `column`, `position` | a milestone's cards (a card with no milestone has no entry) |
+| Milestone | `board` | `state`, `position` | a board's milestones |
+
+`position` is an Integer field. The app reads and writes it as decimal text; the client converts at
+the socket. A position that is not a whole number is refused when the record is written.
+Board and FeatureFlowEvents have no marked field. The list of all cards and all boards is the key
+listing of the schema (`keys_only`) followed by reads of exact keys, 64 to a request.
+FeatureFlowEvents is keyed by milestone and event key (a HashRange primary key); a milestone's
+events are one range read.
+
+Card, Board and Milestone lists never repair data. Read failures stop the command. An incomplete
+read cannot report an empty milestone. A read through a key that LastDB is still filling waits up
+to 10 seconds, then is refused with a retryable answer; the client sends it again.
+
+## Writing
+
+Every write of the app API carries a condition. Kanban reads the stored record (one batched read),
+merges the changed fields, and sends `create`, or `replace` with the revision it read, or `delete`
+with the revision. A list of up to 32 mutations is one atomic commit. A guarded write (`expected`)
+is checked against the record as read. If another writer changed a record in between, the node
+answers `409 conflict`: an unguarded write reads and merges again, up to 5 times.
 
 ## Operational check
 
-The `groom parity-check` command reads named keys and primary values twice.
-It compares the Card all key, the board keys, and the milestone keys named by those records.
-It reports stable differences separately from concurrent changes.
-An incomplete request fails the command. An unknown board also fails.
-The report names its addressed scope. It does not claim a count of unaddressed database data.
-This check does not write data or request an old payload repair.
+The `groom parity-check` command reads the marked fields and the primary values twice. It compares
+each card's board and milestone with the records the marked-field reads return. It reports stable
+differences separately from concurrent changes. An incomplete request fails the command. An unknown
+board also fails. It does not write data.
 
-## Wire format
+## Existing installations
 
-Alternate-key declarations and owned-layout comparisons use the exact Rust wire defaults.
-This keeps key fields, part order, formats, and missing-value behavior intact. Unknown properties and invalid types stop the operation.
+The manifest declares the key as a marked field and no named key. An install over a node that holds
+no kanban data places four empty schemas. On a node that holds records written under the earlier
+named-key declaration, the schema changed (named keys removed, `position` typed as an Integer, and
+the namespace `kanban/` in place of `fkanban/`): it is a new schema with its own records. This
+release converts nothing.
+
+## Manifest
+
+`lastdb-app.json` is generated from `src/schemas.ts` by `bun scripts/write-app-manifest.ts`.
+`bun run check:manifest` (part of CI) fails when it differs, when any schema names a key in
+`record_keys.alternates`, or when the marked fields are not exactly the marks above.

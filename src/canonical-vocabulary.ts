@@ -1,8 +1,7 @@
 /** Standard vocabulary for publication. Local aliases never become canonical fields. */
 import vocabulary from "./canonical-fields.json" with { type: "json" };
-import type { SchemaDefinition } from "./schemas.ts";
+import { EXTRA_SCHEMAS, UNIQUE_SCHEMAS, type SchemaDefinition } from "./schemas.ts";
 import type { FieldAliasProfiles } from "./field-alias-transport.ts";
-import { alternateKeyWire } from "./alternate-key-wire.ts";
 
 type Definition = { description: string; field_type: unknown; version: number; classification: unknown };
 const definitions = vocabulary.fields as Record<string, Definition>;
@@ -29,13 +28,13 @@ export function canonicalSchema(schema: SchemaDefinition): SchemaDefinition {
   };
   const result = structuredClone(schema) as unknown as Record<string, unknown>;
   result.fields = schema.fields.map(rename);
-  if (schema.alternate_keys) {
-    result.alternate_keys = alternateKeyWire(Object.fromEntries(Object.entries(schema.alternate_keys).map(([name, key]) => [name, {
-      ...key,
-      ...(key.hash_field ? { hash_field: rename(key.hash_field) } : {}),
-      ...(key.range_field != null ? { range_field: rename(key.range_field) } : {}),
-      ...(key.range_parts ? { range_parts: key.range_parts.map((part) => ({ ...part, field: rename(part.field) })) } : {}),
-    }])));
+  if (schema.field_keys) {
+    // A mark names fields. Each field name, including an `order_by` part, is the canonical one.
+    result.field_keys = Object.fromEntries(Object.entries(schema.field_keys).map(([field, mark]) => [rename(field),
+      "alternate_key" in mark && typeof mark.alternate_key === "object"
+        ? { alternate_key: { order_by: mark.alternate_key.order_by.map((part) =>
+            typeof part === "string" ? rename(part) : { ...part, field: rename(part.field) }) } }
+        : mark]));
   }
   result.key = Object.fromEntries(Object.entries(schema.key).map(([role, field]) => [role, rename(field)]));
   for (const property of ["field_classifications", "field_interest_categories", "transform_fields"]) {
@@ -61,11 +60,12 @@ export function canonicalSchema(schema: SchemaDefinition): SchemaDefinition {
   return result as unknown as SchemaDefinition;
 }
 
-export function profilesFor(schema: SchemaDefinition, ids: string[]): FieldAliasProfiles {
-  const aliases = aliasesFor(schema);
-  return Object.fromEntries(ids.filter(Boolean).map((id) => [id, aliases]));
-}
-
+/** The local-to-canonical field names of each owned schema, by the schema's wire name (`kanban/Card`). */
 export function applicationAliasProfiles(): FieldAliasProfiles {
-  return Object.fromEntries(Object.entries(bindings).flatMap(([name,aliases]) => [[name,aliases],[`fkanban/${name}`,aliases]]));
+  const profiles: FieldAliasProfiles = {};
+  for (const entry of [...UNIQUE_SCHEMAS, ...EXTRA_SCHEMAS]) {
+    const schema = entry.schema.schema;
+    profiles[`${schema.owner_app_id}/${schema.name}`] = aliasesFor(schema);
+  }
+  return profiles;
 }

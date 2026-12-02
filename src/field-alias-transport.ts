@@ -4,7 +4,7 @@
 import type { Transport } from "@lastdb/app-sdk";
 export type FieldAliasProfiles = Record<string, Record<string, string>>;
 type ObjectValue = Record<string, unknown>;
-const dataRoute = /^\/api\/(query|queries|mutation|mutations|app\/search)(\/|$)/;
+const dataRoute = /^\/(?:api\/app\/search|v1\/(?:read|write))(?:\/|$)/;
 function object(value: unknown): ObjectValue | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as ObjectValue : null;
 }
@@ -35,15 +35,17 @@ function encodeItem(input: unknown, profiles: FieldAliasProfiles): unknown {
   const result = {...value};
   const aliases = profile(value, profiles);
   if (aliases) {
-    for (const key of ["fields", "fields_and_values"]) {
+    for (const key of ["fields", "fields_and_values", "additional_fields", "record"]) {
       const fields = value[key];
       if (Array.isArray(fields)) result[key] = fields.map((field) => typeof field === "string" ? rename(field, aliases, true) : field);
       else if (object(fields)) result[key] = renameObject(fields as ObjectValue, aliases, true);
     }
+    if (typeof value.field === "string") result.field = rename(value.field,aliases,true);
     const expected = object(value.expected);
     if (expected && typeof expected.field === "string") result.expected = {...expected, field:rename(expected.field, aliases, true)};
   }
-  for (const key of ["queries", "mutations", "keys"]) {
+  if (object(value.mutation)) result.mutation = encodeItem(value.mutation, profiles);
+  for (const key of ["mutations", "reads", "keys", "legs"]) {
     if (Array.isArray(value[key])) result[key] = (value[key] as unknown[]).map((item) => encodeItem(item, profiles));
   }
   return result;
@@ -56,8 +58,10 @@ function decodeItem(input: unknown, profiles: FieldAliasProfiles, fallback?: Rec
   const result = {...value};
   if (aliases) {
     const inverse = Object.fromEntries(Object.entries(aliases).map(([local, canonical]) => [canonical, local]));
-    const fields = object(value.fields);
-    if (fields) result.fields = renameObject(fields, inverse, false);
+    for (const key of ["fields", "metadata", "record"]) {
+      const fields = object(value[key]);
+      if (fields) result[key] = renameObject(fields, inverse, false);
+    }
   }
   for (const key of ["results", "result", "response", "rows", "records", "data", "hits"]) {
     if (value[key] !== undefined) result[key] = decodeItem(value[key], profiles, aliases);
@@ -65,17 +69,18 @@ function decodeItem(input: unknown, profiles: FieldAliasProfiles, fallback?: Rec
   return result;
 }
 export function encodeFieldRequest(path: string, body: unknown, profiles: FieldAliasProfiles = {}): unknown {
-  return dataRoute.test(path) ? encodeItem(body, profiles) : body;
+  if (!dataRoute.test(path)) return body;
+  return encodeItem(body, profiles);
 }
 export function decodeFieldReply(path: string, request: unknown, reply: unknown, profiles: FieldAliasProfiles = {}): unknown {
   if (!dataRoute.test(path)) return reply;
   const input = object(request);
   const output = object(reply);
-  if (input && Array.isArray(input.queries) && output && Array.isArray(output.results)) {
-    return {...output, results:output.results.map((item, index) => {
-      const query = object((input.queries as unknown[])[index]);
-      return decodeItem(item, profiles, query ? profile(query, profiles) : undefined);
-    })};
+  if (input && Array.isArray(input.reads) && output && Array.isArray(output.results)) {
+    return { ...output, results: output.results.map((item, index) => {
+      const read = object((input.reads as unknown[])[index]);
+      return decodeItem(item, profiles, read ? profile(read, profiles) : undefined);
+    }) };
   }
   return decodeItem(reply, profiles, input ? profile(input, profiles) : undefined);
 }
@@ -83,7 +88,6 @@ export function fieldAliasTransport(inner: Transport, profiles: FieldAliasProfil
   return {
     target:inner.target,
     async send(method, path, options) {
-      if (!Object.keys(profiles).length) return inner.send(method, path, options);
       const body = options?.body;
       const result = await inner.send(method, path, {...options, body:encodeFieldRequest(path, body, profiles)});
       return {...result, body:decodeFieldReply(path, body, result.body, profiles)};
@@ -105,18 +109,4 @@ export function parseFieldAliases(input: unknown): FieldAliasProfiles | undefine
     Object.defineProperty(output, schema, {value:Object.fromEntries(entries),enumerable:true});
   }
   return output;
-}
-
-/** Present canonical schema metadata through the same local field vocabulary. */
-export function localSchemaMetadata(value: ObjectValue, profiles: FieldAliasProfiles, fallbackId?: string): ObjectValue {
-  const ids = [value.name, value.identity_hash, fallbackId];
-  const id = ids.find((id) => typeof id === "string" && Object.hasOwn(profiles,id));
-  if (typeof id !== "string") return value;
-  const aliases = profiles[id]!;
-  const inverse = Object.fromEntries(Object.entries(aliases).map(([local,canonical]) => [canonical,local]));
-  const result = {...value};
-  if (Array.isArray(value.fields)) result.fields = value.fields.map((field) => typeof field === "string" ? rename(field,inverse,false) : field);
-  const key = object(value.key);
-  if (key) result.key = Object.fromEntries(Object.entries(key).map(([role,field]) => [role, typeof field === "string" ? rename(field,inverse,false) : field]));
-  return result;
 }

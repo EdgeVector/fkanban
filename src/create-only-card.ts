@@ -40,14 +40,8 @@ export async function createOnlyCard(opts: { node: NodeClient; cfg: Config }, ca
   const fields = validateRawFields(cardToFields(card), card.slug);
   const witness = { version: 1 as const, schema_hash: schemaHash, fields };
   serializeSnapshot(witness);
-  if (!await ownedCardBatchSupported(opts.node) || !opts.node.updateRecords || !opts.node.getSchema) {
-    guardError("create_only_unsupported", "The atomic owned-record capability and live schema metadata are required.");
-  }
-  const schema = await opts.node.getSchema(schemaHash);
-  if (schema.fields.length !== CARD_FIELDS.length || new Set(schema.fields).size !== CARD_FIELDS.length ||
-      !CARD_FIELDS.every(field => schema.fields.includes(field)) || schema.key.hash_field !== "slug" ||
-      schema.key.range_field !== null) {
-    guardError("create_only_schema", "The live schema must declare the exact Card key and fields.");
+  if (!await ownedCardBatchSupported(opts.node) || !opts.node.updateRecords) {
+    guardError("create_only_unsupported", "The atomic owned-record batch is required.");
   }
   await opts.node.updateRecords([
     ...CARD_FIELDS.map(field => ({ schemaHash, keyHash: card.slug,

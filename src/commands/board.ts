@@ -85,14 +85,14 @@ function cardCountLabel(count: number): string {
 }
 
 // Both the human text and the structured board list, from a single read (plus a
-// named-key read for the per-board live-card counts). `boardListCmd`
+// board-field read for the per-board live-card counts). `boardListCmd`
 // (CLI) returns one; the MCP tool returns both.
 export async function boardListResult(opts: {
   cfg: Config;
   node: NodeClient;
 }): Promise<{ text: string; boards: BoardWithCount[] }> {
   const boardList = await listBoards(opts.node, opts.cfg);
-  // Failed count reads leave explicit null counts. Board metadata still comes from its named key.
+  // Failed count reads leave explicit null counts. Board metadata still comes from the Board key listing.
   let countByBoard: Map<string, number> | null = null;
   try {
     const allCards = await listCardsForDisplay(opts.node, opts.cfg, { boards: boardList });
@@ -138,12 +138,12 @@ export async function boardListCmd(opts: {
 
 /** Read complete board membership from source records. No legacy membership copies participate. */
 async function readBoardOccupancy(node: NodeClient, cfg: Config, board: string): Promise<Card[]> {
-  const rows = await keyRows(node, schemaHashFor("card", cfg), "by_board", { HashKey: board },
+  const rows = await keyRows(node, schemaHashFor("card", cfg), { via: "board", hash: board },
     CARD_FIELDS.filter(field => field !== "body"));
   return rows.map(row => {
     const card = rowToCard(row);
-    if (card.slug !== row.key.hash || card.board !== board || row.matched_key.hash !== board) {
-      throw new FkanbanError({ code: "board_membership_mismatch", message: "The named board key returned a record outside that board." });
+    if (card.slug !== row.key.hash || card.board !== board) {
+      throw new FkanbanError({ code: "board_membership_mismatch", message: "The board key returned a record outside that board." });
     }
     card[BODY_OMITTED] = true;
     return card;
@@ -166,7 +166,7 @@ export async function boardRmCmd(opts: {
   const live = occupants.filter(card => card.slug !== WRITE_PROBE_SLUG);
   if (occupants.length) {
     const deleting = new Set(live.map(card => card.slug));
-    const all = await keyRows(opts.node, schemaHashFor("card", opts.cfg), "all", { HashKey: "all" },
+    const all = await keyRows(opts.node, schemaHashFor("card", opts.cfg), { all: true },
       ["slug", "deps", "tags"]);
     const externalDependents = all.filter(row => !deleting.has(row.key.hash!)
       && row.key.hash !== WRITE_PROBE_SLUG

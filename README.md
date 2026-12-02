@@ -1,50 +1,59 @@
 # kanban
 
 A kanban board over [LastDB](https://github.com/EdgeVector/lastdb). Cards move through columns.
-Each change goes through the LastDB node (`/api/mutation` + `/api/query`) and uses Mini's
-Schema Service-backed app-schema declaration for its private-visibility record
-shapes.
+Each change goes through the LastDB node's app API (`POST /v1/read` + `POST /v1/write`) over
+the app socket that the launcher passes the installed app. The installer places the record
+shapes from the manifest.
 
 Development source of truth is GitHub `EdgeVector/fkanban`: PRs, the
 `ci-required` check and auto-merge run there. The gate script is `.lastgit/ci.sh`.
 
-Schemas, registered under the `fkanban/*` app namespace (so they never collide
+Schemas, placed under the `kanban/*` app namespace (so they never collide
 with `brain/*` or any other app on a shared daemon):
 
-- **`fkanban/Card`** — primary record by `slug` (includes body)
-- **`fkanban/Board`** — board metadata by `slug`
-- **`fkanban/Milestone`** — milestone metadata by `slug`
+- **`kanban/Card`** — primary record by `slug` (includes body)
+- **`kanban/Board`** — board metadata by `slug`
+- **`kanban/Milestone`** — milestone metadata by `slug`
+- **`kanban/FeatureFlowEvents`** — feature-delivery stage history, by milestone and event key
 
 Default columns: `backlog → todo → doing → done`.
 
-### Named alternate keys
+### Fields marked as alternate keys
 
-Each card write changes one primary record. Named keys serve the board, milestone, and all-card lists.
-The board and milestone ranges retain the column, position, and slug order.
+Each card write changes one primary record. Three fields are marked as alternate keys in the
+schema, so LastDB computes their entries from the record in the same transaction as the write.
+Kanban names no key and sends no key value.
+
+| Read | Marked field | Ordered by |
+|---|---|---|
+| a board's cards (all, or one column) | `Card.board` | column, then position, then slug |
+| a milestone's cards | `Card.milestone` | column, then position, then slug |
+| a board's milestones | `Milestone.board` | state, then position, then slug |
+
+`position` is an Integer field, so the order is numeric. The CLI and MCP still show it as text.
+A card with no milestone has no entry under `Card.milestone`. Every card and board list comes
+from the key listing of the schema (`keys_only`), then reads of exact keys.
 Each read returns the primary key for a later mutation.
-
-LastDB changes the record and its alternate addresses in one native request.
-The alternate address has no separate payload copy.
 Canonical field reuse supplies definitions and types. Each schema retains its own values.
 
-Init does not convert existing data.
-The rules for an existing home are in
-[docs/multi-key-schemas.md](docs/multi-key-schemas.md#existing-installations).
+The marks are in [lastdb-app.json](lastdb-app.json). They are generated from `src/schemas.ts` by
+`bun scripts/write-app-manifest.ts`, and CI fails when the manifest differs from the source.
+More: [docs/multi-key-schemas.md](docs/multi-key-schemas.md).
 
 > Contributing to kanban itself? See [AGENTS.md](AGENTS.md) for the
 > build/run/dogfood + PR workflow and the non-obvious gotchas.
 
 > **Just want to use kanban?** Skip straight to
-> [Prerequisites](#prerequisites) + [Quick start](#quick-start). `kanban init`
-> asks Mini to register/resolve the `fkanban/*` schemas and seeds the default
-> board.
+> [Prerequisites](#prerequisites) + [Quick start](#quick-start). `lastdb app install kanban`
+> places the `kanban/*` schemas and registers the app's access; `kanban init` pins the schema
+> names and seeds the default board.
 
-Schema setup has one supported path: `kanban init` calls Mini's
-`POST /api/apps/declare-schema`. Mini resolves the definition through Schema
-Service, loads the local owned schema, and returns the identity that fkanban
-may persist. Each schema owns its record values. There is no fkanban-side Schema Service script and no Mini
-local-mint fallback. A changed definition identity stops init and leaves the
-config unchanged.
+Kanban is a restricted LastDB app. Its manifest (`lastdb-app.json`) declares the schemas and the
+`access` it needs. The installer places each schema at the manifest definition, and the launcher
+starts kanban with `LASTDB_SOCKET_PATH` (the app socket) and `LASTDB_APP` set. The node serves it
+only `/v1/read` and `/v1/write`, for its own schemas. Kanban declares no schema, reads no identity,
+and builds no socket path. On a node with no kanban data, an install places four empty schemas and
+nothing else; `kanban init` then creates the default board.
 
 ## Prerequisites
 
@@ -65,37 +74,17 @@ cd kanban
 bun install
 ```
 
-**3. A running folddb node.** kanban is a thin client — it needs a running
-**folddb node** to talk to (`init` defaults to `Unix socket ~/.lastdb/data/folddb.sock (local)`). Start
-one before `init` in one of two ways:
+**3. A running LastDB node with kanban installed.** kanban is a thin client. It reaches the
+node over the app socket that the launcher passes it:
 
-- **Homebrew (recommended for just using kanban):** install folddb from the
-  [EdgeVector/homebrew-folddb](https://github.com/EdgeVector/homebrew-folddb)
-  tap and start the daemon. It serves the Unix socket **~/.lastdb/data/folddb.sock** by default — exactly
-  `init`'s default `--node-url`.
+```bash
+lastdb status                 # the node is up
+lastdb app install kanban     # places the kanban/* schemas and registers the app's access
+```
 
-  ```bash
-  brew install edgevector/folddb/folddb
-  brew services start folddb          # background daemon, restarts at login
-  ```
-
-  (`folddb daemon start` works too if you'd rather not run it as a service.)
-
-  You don't need to run `folddb setup` first: `kanban init` auto-provisions
-  the node identity on first run against a fresh, unprovisioned node — so a
-  kanban-only user can skip it (handy for headless/SSH/CI: just start a node,
-  then `kanban init`, no interactive wizard required). `folddb setup` remains
-  the way to set up a full folddb identity (24-word recovery phrase, cloud
-  sync) if you want one.
-
-- **From the fold monorepo (for fold devs):**
-
-  ```bash
-  cd fold/fold_db_node && ./run.sh --local --dev
-  ```
-
-Once a node is up, run `bun src/cli.ts doctor` to confirm it's reachable, then
-`bun src/cli.ts init` to bootstrap the board.
+Start kanban through its `~/.local/bin/kanban` link (made by the install). A developer who runs
+`bun src/cli.ts` from a checkout sets `LASTDB_SOCKET_PATH` (the app socket) and `LASTDB_APP=kanban`
+by hand. Run `kanban doctor` to confirm the socket, the grant, and each marked key.
 
 ## Install the global `kanban` shim
 
@@ -127,18 +116,10 @@ a folddb node up), from inside the `kanban` repo:
 ```bash
 bun run install-cli   # one-time: put kanban on PATH (see "Install the global shim")
 
-# Bootstrap the node, register/resolve the fkanban schemas, and seed the
-# default board. On a fresh bootstrap, `init` ends by printing a "Next steps" block —
-# including the `claude mcp add fkanban …` command to register the MCP server
-# (the form is picked for you based on whether the `kanban` shim is on PATH).
+# Pin the owned schema names and seed the default board. `init` ends by printing a
+# "Next steps" block, including the `claude mcp add fkanban …` command to register the
+# MCP server (the form is picked for you based on whether the `kanban` shim is on PATH).
 kanban init
-
-# …or point at an ephemeral dev node. The CLI's --schema-service-url is recorded
-# in config for diagnostics only (it shows in `kanban doctor`); Mini owns the
-# required Schema Service registration call.
-kanban init \
-  --node-url http://127.0.0.1:9105 \
-  --schema-service-url https://y0q3m6vk75.execute-api.us-west-2.amazonaws.com
 
 kanban add ship-login --title "Ship login flow" --tags auth,p1
 kanban move ship-login doing
@@ -149,28 +130,14 @@ kanban list
 (Haven't installed the shim? Every `kanban <cmd>` below works as
 `bun run src/cli.ts <cmd>` run from the repo directory.)
 
-Init declares owned schemas with compound named keys. Each schema owns its values.
-Init does not convert existing data or change an accepted schema address.
-Mini resolves or registers each declaration with Schema Service.
-The `--schema-service-url` value is diagnostic because Mini owns that call.
+Init pins the exact schema names (`kanban/Card`, ...) in `~/.kanban/config.json` and creates the
+default board. It declares no schema and converts no data. A config from before the app API,
+which pinned schema hashes, is replaced by init.
 
-Schema synchronization has one executable transport: F-Kanban's node client
-calls Mini's `POST /api/apps/declare-schema` (normally through `kanban init`).
-F-Kanban must not call Schema Service, use the legacy owner-declare route,
-accept `local_mint`, or copy rows as part of a field expansion. The ci-required gate runs
-`bun run check:schema-sync-boundary` and rejects those bypasses. An incompatible
-key-layout migration is a separately designed and reviewed operation; it is
-never inferred from schema synchronization.
-
-If `init` reports `schema_not_writable`, the node has a `fkanban/*` schema that
-**resolves but isn't writable for all fields** — usually an older, narrower
-version of the schema (fewer fields than this kanban build expects), sometimes
-loaded *alongside* the current one. `init` now refuses to adopt such a hash
-(it would 400 every subsequent write) and **leaves your existing config
-untouched**, so the board keeps working. The fix is node-side: repair or
-upgrade Mini's registered schema declaration path, then re-run `kanban init`. `init`
-and `kanban doctor` write-probe the schema hashes before trusting them, so a
-stale duplicate can't silently break writes.
+The ci-required gate runs `bun run check:schema-sync-boundary` and `bun run check:manifest`.
+The first rejects an `/api/` owner route, a hand-built socket path, a named alternate key, a
+schema declaration, `local_mint`, and a row copy. The second fails when `lastdb-app.json` differs
+from the source definitions or names a key other than the marked fields.
 
 ```
 Default board  (default)
@@ -191,7 +158,7 @@ DONE  (0)
 
 | Command | What it does |
 |---|---|
-| `kanban init` | bootstrap node + register/resolve schemas + seed default board (idempotent) |
+| `kanban init` | pin the owned schema names + seed default board (idempotent) |
 | `kanban add <slug>` | create/update a card (`--title --board --column --assignee --tags --deps --replace-deps --surfaces --priority P0-P3 --milestone <slug> --kind pr\|registry\|tracker\|umbrella\|meta\|program\|capstone\|validation --body`, or pipe body on stdin) |
 | `kanban mark <slug> <line>` | append one marker line to an existing card body, idempotently (`--json`) |
 | `kanban move <slug> <column>` | move a card to a column (`--from/--expect COL` as a compare-and-swap claim guard, `--position N`, `--force` as an explicit override for dependency blocks and default/todo pickup-readiness policy) |
@@ -478,8 +445,7 @@ kanban add ui --deps "" --replace-deps  # explicitly clear all deps
 
 Edges are stored in the Card schema's `deps` array field. They are
 not part of the body and they are not user tags, so an agent cannot accidentally
-erase or forge a dependency while editing prose or labels. Mini local declaration expands the
-existing `fkanban/Card` schema to add `deps`.
+erase or forge a dependency while editing prose or labels.
 
 `add --deps` and `dep add` require every dependency slug to resolve to an
 existing live card before writing. Generic card updates preserve existing deps
@@ -622,22 +588,19 @@ and each body are capped unless you opt out.
 (usually `done`) and is preserved across later tag/body grooming updates. Legacy
 or not-yet-complete cards expose it as an empty string.
 
-## Registered vs Shared Schemas
+## Placed vs Shared Schemas
 
-The `fkanban/Card` and `fkanban/Board` schemas are private in visibility, but
-every identity is registered with Schema Service. `kanban init` asks Mini to
-resolve/register them and persists the returned catalog hashes in config after
-write-probing them.
-
-Shared-surface publication is only for contracts fkanban deliberately exposes
-to another app or an external surface. Ordinary board storage does not publish
-its schemas, but registration with Schema Service is still mandatory.
+The `kanban/*` schemas are private in visibility. `lastdb app install kanban` places them from
+`lastdb-app.json` and registers the app's `access` grant. Shared-surface publication is only for
+contracts kanban deliberately exposes to another app or an external surface. Ordinary board
+storage does not publish its schemas.
 
 ## Design notes
 
-- **NodeOwner writes.** Mutations go in without a capability token — correct
-  for a local / ephemeral node with `APP_IDENTITY_ENFORCE` off. A consent
-  handshake under enforcement is out of scope here.
+- **Conditional writes.** Every `/v1/write` carries a condition. Kanban reads the record,
+  merges the changed fields, and writes a `replace` that names the revision it read. A competing
+  write refuses the list with `409 conflict`; an unguarded write reads and merges again (up to 5
+  times), and a guarded write (`--from`, create-only, guarded move) reports `cas_conflict`.
 - **Delete.** `rm` deletes the card (hard erase; no trash / undo). To preserve
   dependency resolution, card deletion refuses while live dependents still
   point at the card; `board rm --force` has the same guard for cards outside

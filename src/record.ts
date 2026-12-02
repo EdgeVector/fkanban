@@ -1,5 +1,5 @@
 import { guardedCardUpdate } from "./guarded-card-update.ts";
-import { keyRows, requireMultiKey } from "./multi-key.ts";
+import { allKeys, keyRows, requireMultiKey } from "./multi-key.ts";
 // Domain helpers: turn fold_db query rows into typed Card / Board records,
 // list + find by slug, and slug + column validation.
 
@@ -2780,7 +2780,7 @@ export async function readAllCardRecords(
   const schemaHash = schemaHashFor("card", cfg);
   requireMultiKey(cfg);
   const projection = [...new Set(["slug", "tags", ...requestedFields])];
-  const hashes = (await keyRows(node, schemaHash, "all", { HashKey: "all" }, ["slug"])).map(row => row.key.hash!);
+  const hashes = await allKeys(node, schemaHash);
   // Bound the number of full bodies per response.
   const chunks = Array.from({ length: Math.ceil(hashes.length / 16) }, (_, i) => hashes.slice(i * 16, i * 16 + 16));
   const rows = await mapWithConcurrency(
@@ -2839,9 +2839,8 @@ async function listCardsWithFieldsTraced(
   return { cards: fields.includes("body") ? cards : markBodyOmitted(cards), servedBy: "card-point-read" };
 }
 
-// The node's /api/query `filter` is a fold_db HashRangeFilter (HashKey /
-// range-key shapes only) — field-equality filters like `{column: "todo"}` are
-// NOT a node capability and 400 on every call. All field filtering therefore
+// A `queryAll` filter is a key shape (HashKey / range-key shapes only) — field-equality
+// filters like `{column: "todo"}` are NOT a node capability and are refused. All field filtering therefore
 // happens CLIENT-SIDE. Before 2026-07-17 each filtered list sent the doomed
 // filter anyway and only then fell back (one guaranteed 400 per list; ~21
 // node queries per `list --column todo`; rows=1 Card point-read storms were
@@ -2939,7 +2938,7 @@ export async function listCards(
 
 /**
  * Complete Card bodies for commands that read or change text.
- * The all-card named key supplies primary identities. Bounded primary batches
+ * The key listing of the Card schema supplies primary identities. Bounded primary batches
  * fetch the fields. Duplicate results retain the complete body defensively.
  */
 export async function listCardsWithBodies(
@@ -3140,7 +3139,7 @@ export async function listCardsByFilter(
 
 export async function listBoards(node: NodeClient, cfg: Config): Promise<Board[]> {
   requireMultiKey(cfg);
-  return (await keyRows(node, schemaHashFor("board", cfg), "all", { HashKey: "all" }, fieldsFor("board")))
+  return (await keyRows(node, schemaHashFor("board", cfg), { all: true }, fieldsFor("board")))
     .map(rowToBoard).filter(board => board.slug.length > 0);
 }
 
@@ -3420,7 +3419,7 @@ export async function ensureBoardRecord(node: NodeClient, cfg: Config, slug: str
   if (!slug) throw new FkanbanError({ code: "board_not_found", message: "An empty board slug cannot identify a board." });
   const board = await findBoard(node, cfg, slug);
   if (board) return board;
-  const references = await keyRows(node, schemaHashFor("card", cfg), "by_board", { HashKey: slug }, ["slug", "tags"]);
+  const references = await keyRows(node, schemaHashFor("card", cfg), { via: "board", hash: slug }, ["slug", "tags"]);
   if (!references.some(row => row.key.hash !== WRITE_PROBE_SLUG)) {
     throw new FkanbanError({ code: "board_not_found", message: "Board " + JSON.stringify(slug) + " does not exist.",
       hint: boardCreateHint(slug) });
@@ -3488,7 +3487,7 @@ function sortMilestones(milestones: Milestone[]): Milestone[] {
   );
 }
 
-/** A failed named-key read is not an empty milestone list. */
+/** A failed marked-field read is not an empty milestone list. */
 export async function listMilestonesOnBoard(node: NodeClient, cfg: Config, board: string): Promise<Milestone[]> {
   requireMultiKey(cfg);
   const milestones = await listMilestonesByBoardKey(node, cfg, board);
@@ -3901,7 +3900,7 @@ export function applyBodyPriorityTag(card: Pick<Card, "body" | "tags">, explicit
 }
 
 
-export const CARD_DELETE_BATCH = 48;
+export const CARD_DELETE_BATCH = 32;
 
 /** Bounded primary-key batches. No per-record request or implicit retry. */
 export async function deleteCardRecordsBatch(

@@ -1,10 +1,9 @@
-// Operational check: compare named addresses with keyed primary values.
+// Operational check: compare the records a marked-field read returns with the keyed primary values.
 // Two complete reads separate stable differences from concurrent changes. This command never writes.
 import { FkanbanError, type NodeClient, type QueryFilter, type QueryRow } from "../client.ts";
 import { schemaHashFor, type Config } from "../config.ts";
 import { keyRows, requireMultiKey, type NamedRow } from "../multi-key.ts";
 import { mapWithConcurrency, PARTITION_READ_CONCURRENCY } from "../concurrency.ts";
-import { padPositionSegment } from "../position_key.ts";
 import { findBoard, listBoards } from "../record.ts";
 
 export type ParityCheckOptions = { cfg: Config; node: NodeClient; json?: boolean; board?: string };
@@ -40,7 +39,7 @@ async function snapshot(opts: ParityCheckOptions): Promise<Snapshot> {
   const milestoneSchema = schemaHashFor("milestone", opts.cfg);
   const [boards, allCards] = await Promise.all([
     listBoards(opts.node, opts.cfg),
-    keyRows(opts.node, cardSchema, "all", { HashKey: "all" }, cardFields),
+    keyRows(opts.node, cardSchema, { all: true }, cardFields),
   ]);
   const boardNames = opts.board ? [opts.board] : [...new Set([
     ...boards.map(board => board.slug),
@@ -48,8 +47,8 @@ async function snapshot(opts: ParityCheckOptions): Promise<Snapshot> {
   ])];
   const parts = await mapWithConcurrency(boardNames, async board => {
     const [cards, milestones] = await Promise.all([
-      keyRows(opts.node, cardSchema, "by_board", { HashKey: board }, cardFields),
-      keyRows(opts.node, milestoneSchema, "by_board", { HashKey: board }, milestoneFields),
+      keyRows(opts.node, cardSchema, { via: "board", hash: board }, cardFields),
+      keyRows(opts.node, milestoneSchema, { via: "board", hash: board }, milestoneFields),
     ]);
     return { board, cards, milestones };
   }, PARTITION_READ_CONCURRENCY);
@@ -66,7 +65,7 @@ async function snapshot(opts: ParityCheckOptions): Promise<Snapshot> {
   const [milestones, milestoneParts] = await Promise.all([
     primaryRecords(opts.node, milestoneSchema, milestoneKeys, milestoneFields),
     mapWithConcurrency(milestoneKeys,
-      slug => keyRows(opts.node, cardSchema, "by_milestone", { HashKey: slug }, cardFields),
+      slug => keyRows(opts.node, cardSchema, { via: "milestone", hash: slug }, cardFields),
       PARTITION_READ_CONCURRENCY),
   ]);
   const issues = new Map<string, Issue>();
@@ -80,7 +79,6 @@ async function snapshot(opts: ParityCheckOptions): Promise<Snapshot> {
   const expectedBoard = new Set<string>();
   const expectedMilestone = new Set<string>();
   const expectedMilestoneBoard = new Set<string>();
-  const orderedRange = (state: string, position: string, slug: string) => state + "#" + padPositionSegment(position) + "#" + slug;
   for (const slug of new Set(cardKeys)) {
     const row = cards.get(slug);
     if (!row) {
@@ -94,10 +92,9 @@ async function snapshot(opts: ParityCheckOptions): Promise<Snapshot> {
     }
     if (opts.board && row.fields.board !== opts.board) continue;
     const fields = row.fields as Record<string, string>;
-    expectedAll.add(address("all", slug, slug));
-    const range = orderedRange(fields.column!, fields.position!, slug);
-    expectedBoard.add(address(fields.board!, range, slug));
-    if (fields.milestone) expectedMilestone.add(address(fields.milestone, range, slug));
+    expectedAll.add(address("all", "", slug));
+    expectedBoard.add(address(fields.board!, "", slug));
+    if (fields.milestone) expectedMilestone.add(address(fields.milestone, "", slug));
   }
   for (const slug of milestoneKeys) {
     const row = milestones.get(slug);
@@ -108,23 +105,24 @@ async function snapshot(opts: ParityCheckOptions): Promise<Snapshot> {
     if (!checkFields("Milestone", slug, row, milestoneFields)) continue;
     if (opts.board && row.fields.board !== opts.board) continue;
     const fields = row.fields as Record<string, string>;
-    expectedMilestoneBoard.add(address(fields.board!, orderedRange(fields.state!, fields.position!, slug), slug));
+    expectedMilestoneBoard.add(address(fields.board!, "", slug));
   }
-  const compare = (schema: string, key: string, expected: Set<string>, rows: NamedRow[]) => {
-    const actual = new Set(rows.map(row => address(row.matched_key.hash, row.matched_key.range, row.key.hash!)));
+  // A read through a marked field returns the record. The marked field's value is the address.
+  const compare = (schema: string, key: string, expected: Set<string>, rows: NamedRow[], hashOf: (row: NamedRow) => string) => {
+    const actual = new Set(rows.map(row => address(hashOf(row), "", row.key.hash!)));
     for (const encoded of expected) if (!actual.has(encoded)) {
       const [hash, range, slug] = JSON.parse(encoded) as [string, string, string];
-      add({ schema, key, hash, range, slug, reason: "missing_named_address" });
+      add({ schema, key, hash, range, slug, reason: "missing_from_marked_field_read" });
     }
     for (const encoded of actual) if (!expected.has(encoded)) {
       const [hash, range, slug] = JSON.parse(encoded) as [string, string, string];
-      add({ schema, key, hash, range, slug, reason: "unexpected_named_address" });
+      add({ schema, key, hash, range, slug, reason: "unexpected_in_marked_field_read" });
     }
   };
-  compare("Card", "all", expectedAll, scopedAll);
-  compare("Card", "by_board", expectedBoard, cardsOnBoard);
-  compare("Milestone", "by_board", expectedMilestoneBoard, milestonesOnBoard);
-  compare("Card", "by_milestone", expectedMilestone, milestoneParts.flat().filter(row => !opts.board || row.fields.board === opts.board));
+  compare("Card", "all", expectedAll, scopedAll, () => "all");
+  compare("Card", "board", expectedBoard, cardsOnBoard, row => String(row.fields.board));
+  compare("Milestone", "board", expectedMilestoneBoard, milestonesOnBoard, row => String(row.fields.board));
+  compare("Card", "milestone", expectedMilestone, milestoneParts.flat().filter(row => !opts.board || row.fields.board === opts.board), row => String(row.fields.milestone));
   return { issues, partitions: 2 + 2 * boardNames.length + milestoneKeys.length, records: cards.size + milestones.size };
 }
 
@@ -140,7 +138,7 @@ export async function parityCheckResult(opts: ParityCheckOptions) {
   for (const issue of drift) changed.delete(identity(issue));
   return {
     ok: drift.length === 0,
-    scope: "Card all-key records, declared boards, and milestone keys named by those records. This is not a count of unaddressed database data.",
+    scope: "Card records, declared boards, and milestones named by those records, read through the board and milestone fields. This is not a count of unaddressed database data.",
     partitions_checked: second.partitions,
     rows_checked: second.records,
     reads_completed: 2,
@@ -153,8 +151,8 @@ export async function parityCheckCmd(opts: ParityCheckOptions): Promise<{ text: 
   const report = await parityCheckResult(opts);
   if (opts.json) return { text: JSON.stringify(report, null, 2), ok: report.ok };
   const lines = [
-    "parity-check: " + report.rows_checked + " primary records; " + report.partitions_checked + " named-key reads per pass",
-    report.ok ? "✓ No stable named-key differences in the addressed scope." : "✗ " + report.drift.length + " stable named-key differences.",
+    "parity-check: " + report.rows_checked + " primary records; " + report.partitions_checked + " marked-field reads per pass",
+    report.ok ? "✓ No stable differences between the marked-field reads and the primary records in the addressed scope." : "✗ " + report.drift.length + " stable differences between the marked-field reads and the primary records.",
     ...report.drift.map(issue => JSON.stringify(issue)),
     report.churn.length ? "Concurrent changes: " + report.churn.length + " differences changed between the two reads." : "No differences changed between the two reads.",
     report.scope,

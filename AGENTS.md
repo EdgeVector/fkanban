@@ -26,13 +26,15 @@ Decision: `decision-2026-10-09-retire-all-tests-and-test-coverage`.
 - Keep product code and non-test build, format, lint, secret, and deployment checks.
 <!-- last-stack:no-tests:end -->
 
-## Schema-owned values and named alternate keys (Tom, 2026-10-29)
+## Schema-owned values and fields marked as alternate keys (Tom, 2026-10-29/30, 2026-11-30)
 
-New designs use one schema with named alternate keys for the same records.
-Canonical field reuse supplies definitions, not shared record values.
-Preserve existing schemas. Keep record order, cursors, complete membership, and primary mutation keys.
-Use the compound-key contract. Preserve each app's declared key order.
+One schema owns its records and values. A field marked as an alternate key gives a read by that
+field; LastDB computes the entries in the write's transaction, so the app names no key and sends
+no key value and no `alternates`. Canonical field reuse supplies definitions, not shared record values.
+Preserve key order, range bounds, complete membership, primary mutation keys, and batch requests.
 Use CI for the latency comparison. Source work does not authorize a primary data change.
+Kanban is a restricted app: it uses only `/v1/read` and `/v1/write` over the socket in
+`LASTDB_SOCKET_PATH`, declares no schema, and builds no socket path.
 
 # AGENTS.md — developing kanban itself
 
@@ -66,17 +68,18 @@ Brain, and create or update a matching kanban card when the issue is
 actionable. Prefer dedupe/update over duplicate records. Do this
 opportunistically, unless filing it would materially derail urgent user work.
 
-List paths read schema-owned records through named keys. Fetch the body by primary key before a body change.
+List paths read schema-owned records through fields marked as alternate keys. Fetch the body by primary key before a body change.
 Do not write back a preview or a record whose body was omitted.
 
 ## Build / typecheck
 
-The tests are deleted (Tom, 2026-10-09). The gate runs the schema-sync boundary
-check, typecheck, and a bundle compile of the CLI and MCP entrypoints.
+The tests are deleted (Tom, 2026-10-09). The gate runs the app boundary check, the
+manifest check, typecheck, and a bundle compile of the CLI and MCP entrypoints.
 
 ```bash
 bun install            # worktrees start with NO node_modules — do this FIRST
 bun run typecheck      # tsc --noEmit
+bun run check:manifest # lastdb-app.json matches src/schemas.ts (regenerate: bun scripts/write-app-manifest.ts)
 ```
 
 CI runs the same checks (`.lastgit/ci.sh`) plus a `ci-required` umbrella and
@@ -86,19 +89,22 @@ CodeQL (~1 min, `--frozen-lockfile` — keep `bun.lock` in sync).
 
 ```bash
 bun run src/cli.ts <cmd>     # or the bin/kanban shim once on PATH
-bun run src/cli.ts ping      # liveness check: ONE status read, no board read
+bun run src/cli.ts ping      # liveness check: ONE keys-only read, no board read
 bun run src/cli.ts list      # smoke read (board data-plane round-trip)
 ```
 
-The CLI needs a running LastDB node. Tom's primary brain is reached over
-the configured Unix socket. Dogfood by
-reading/writing **through the CLI/MCP**; NEVER `kill`/reset/`brew restart` the
-primary node or wipe its data. For destructive/migration tests spin up an
-ephemeral node with its own socket / isolated data dir:
+The CLI needs a running LastDB node and the app socket that the launcher passes
+(`LASTDB_SOCKET_PATH`, with `LASTDB_APP=kanban`). Dogfood by reading/writing **through the
+CLI/MCP**; NEVER `kill`/reset the primary node or wipe its data. For destructive tests use an
+isolated developer node (`lastdb dev up`). Place the schemas the way the installer does
+(`POST /api/apps/declare-schema` for each manifest entry, then `POST /api/apps/register` with the
+manifest `access`), then point kanban at that node's `apps.sock`. Set
+`FKANBAN_DISABLE_BRAIN_CHECKPOINTS=1`: a card entering `done` otherwise spawns the `brain` CLI,
+which reaches the primary's brain through brain's own launcher.
 
 ```bash
-bun run src/cli.ts init --node-socket-path /tmp/fkanban-test.sock \
-  --schema-service-url <dev-schema-service-url>
+LASTDB_SOCKET_PATH=<session>/owner/apps.sock LASTDB_APP=kanban KANBAN_CONFIG=/tmp/k.json \
+  FKANBAN_DISABLE_BRAIN_CHECKPOINTS=1 bun run src/cli.ts init
 ```
 
 ## Review workflow

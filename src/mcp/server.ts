@@ -71,7 +71,7 @@ const freshClaimChainSchema = z.object({
 });
 
 export const FKANBAN_MCP_NAME = "fkanban";
-export const FKANBAN_MCP_VERSION = "0.1.0";
+export const FKANBAN_MCP_VERSION = "0.2.0";
 
 // The read-only vs mutating tool split, as the single source of truth for both
 // the MCP instructions blurb below and the `readOnlyHint` on each tool. Keeping
@@ -379,7 +379,7 @@ export function createFkanbanMcpServer(
       });
     }
     requireMultiKey(cfg);
-    const node = explicitNode ?? newNodeClient({ baseUrl: cfg.nodeUrl, schemaFieldAliases:cfg.schemaFieldAliases, socketPath: resolveSocketPath(cfg) });
+    const node = explicitNode ?? newNodeClient({ baseUrl: cfg.nodeUrl, socketPath: resolveSocketPath(cfg) });
     return { cfg, node };
   };
   const server = new McpServer(
@@ -1721,7 +1721,7 @@ export async function startMcpServer(opts: { verbose?: Verbose } = {}): Promise<
   let server: McpServer;
   try {
     const cfg = readConfig();
-    const node = newNodeClient({ baseUrl: cfg.nodeUrl, schemaFieldAliases:cfg.schemaFieldAliases, verbose: opts.verbose, socketPath: resolveSocketPath(cfg) });
+    const node = newNodeClient({ baseUrl: cfg.nodeUrl, verbose: opts.verbose, socketPath: resolveSocketPath(cfg) });
     server = createFkanbanMcpServer({ cfg, node });
   } catch (err) {
     if (err instanceof ConfigMissingError || err instanceof ConfigInvalidError) {
