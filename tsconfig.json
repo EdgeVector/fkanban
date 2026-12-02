@@ -26,12 +26,7 @@
     "skipLibCheck": true,
     "noEmit": true,
 
-    "allowImportingTsExtensions": true,
-
-    "baseUrl": ".",
-    "paths": {
-      "@lastdb/app-sdk": ["./vendor/lastdb-app-sdk"]
-    }
+    "allowImportingTsExtensions": true
   },
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist"]
